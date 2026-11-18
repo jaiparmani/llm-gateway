@@ -1271,6 +1271,48 @@ check("the monitor page is the same document, served at /monitor", await (async 
 check("the 500 handler uses a generic message, not the raw error",
   !monResp.raw.includes("__KEY__"), "key would have been in the response");
 
+console.log("\n── availability: can a call succeed right now? ──");
+
+const dbA = makeD1(schema);
+const storeA = new Store(dbA);
+const gatewayA = new Gateway(storeA, { defaultModel: "stub/default", upstreamUrl, timeoutMs: 5000 });
+const depsA = withWaitUntil({ store: storeA, gateway: gatewayA, adminToken: "admin-t0ken" });
+const reqA = reqFor(depsA);
+
+const availUnauth = await reqA("GET", "/v1/availability", undefined, "");
+check("GET /v1/availability needs a token", availUnauth.status === 401, availUnauth.raw);
+
+const availEmpty = await reqA("GET", "/v1/availability");
+check("with no keys, nothing is available", availEmpty.status === 200 && availEmpty.body.available === false && availEmpty.body.keys.total === 0, availEmpty.body);
+
+await reqA("POST", "/v1/keys", { keys: [keyOf("p"), keyOf("q")].join("\n") });
+const clientA = (await reqA("POST", "/v1/clients", { name: "evolve" })).body.token as string;
+
+const availFresh = await reqA("GET", "/v1/availability", undefined, clientA);
+check("a client token can read availability", availFresh.status === 200, availFresh.raw);
+check("two fresh keys are both available", availFresh.body.available === true && availFresh.body.keys.available === 2, availFresh.body);
+check("availability never includes key values", !availFresh.raw.includes(keyOf("p")) && !availFresh.raw.includes("sk-or-v1-ppp"), availFresh.raw);
+
+seen.length = 0;
+script = [rateLimitedUntil(60 * 60_000), say("ok")];
+await reqA("POST", "/v1/chat/completions", { messages: [{ role: "user", content: "hi" }] }, clientA);
+const availOne = await reqA("GET", "/v1/availability", undefined, clientA);
+check("after one key's 429 with a future reset, the other is still available",
+  availOne.body.available === true && availOne.body.keys.available === 1 && availOne.body.keys.rateLimited === 1, availOne.body);
+check("nextResetAt stays null while something is available", availOne.body.nextResetAt === null, availOne.body);
+
+seen.length = 0;
+script = [rateLimitedUntil(30 * 60_000)];
+await reqA("POST", "/v1/chat/completions", { messages: [{ role: "user", content: "hi" }] }, clientA);
+const availNone = await reqA("GET", "/v1/availability", undefined, clientA);
+check("with every key inside a reset window, nothing is available",
+  availNone.body.available === false && availNone.body.keys.available === 0, availNone.body);
+check("nextResetAt is the soonest reset, in the future",
+  typeof availNone.body.nextResetAt === "string" && Date.parse(availNone.body.nextResetAt) > Date.now() &&
+  Date.parse(availNone.body.nextResetAt) <= Date.now() + 31 * 60_000, availNone.body);
+check("the provider breakdown agrees", availNone.body.providers[0].available === false && availNone.body.providers[0].rateLimited === 2, availNone.body.providers);
+check("/v1/quota is the same view", (await reqA("GET", "/v1/quota", undefined, clientA)).body.available === false);
+
 stub.close();
 console.log(failures ? `\n${failures} failing` : "\nall passing");
 process.exit(failures ? 1 : 0);

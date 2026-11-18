@@ -865,6 +865,77 @@ export class Gateway {
   }
 
   /**
+   * Can a call succeed right now? For callers (not just the admin) that want to
+   * check before spending a request, or to know when to come back.
+   *
+   * A key is "available" when it isn't paused (itself or via its provider),
+   * isn't benched, and isn't inside a reset window a provider's 429 reported —
+   * the same "healthy" rule `usableKeys()` uses for rotation. Nothing here is a
+   * guessed quota: `remaining` is only what a provider's own rate-limit headers
+   * last said, and null when it never said. No key values, masked or not.
+   */
+  async availabilityView(): Promise<{
+    available: boolean;
+    keys: { total: number; usable: number; available: number; rateLimited: number; benched: number; paused: number };
+    nextResetAt: string | null;
+    providers: {
+      provider: string; label: string; available: boolean;
+      keys: number; availableKeys: number; rateLimited: number; benched: number; paused: number;
+      nextResetAt: string | null; remaining: number | null;
+    }[];
+    checkedAt: string;
+  }> {
+    const keys = await this.store.publicKeys();
+    const pausedProviders = await this.store.pausedProviders();
+    const now = Date.now();
+    const state = keys.map((k) => {
+      const paused = k.paused || pausedProviders.has(k.provider);
+      const limitedUntil = k.rateLimitedUntil && Date.parse(k.rateLimitedUntil) > now ? k.rateLimitedUntil : null;
+      return { k, paused, limitedUntil, available: !paused && !k.benched && !limitedUntil };
+    });
+    const earliest = (list: typeof state) => {
+      const times = list.map((s) => s.limitedUntil).filter((t): t is string => !!t).sort();
+      return times[0] ?? null;
+    };
+    const usable = state.filter((s) => !s.paused);
+    const availableCount = state.filter((s) => s.available).length;
+
+    const byProvider = new Map<string, typeof state>();
+    for (const s of state) byProvider.set(s.k.provider, [...(byProvider.get(s.k.provider) ?? []), s]);
+
+    return {
+      available: availableCount > 0,
+      keys: {
+        total: state.length,
+        usable: usable.length,
+        available: availableCount,
+        rateLimited: state.filter((s) => s.limitedUntil && !s.paused).length,
+        benched: state.filter((s) => s.k.benched && !s.paused).length,
+        paused: state.filter((s) => s.paused).length,
+      },
+      // Only meaningful when nothing is available: the soonest a limited key comes back.
+      nextResetAt: availableCount > 0 ? null : earliest(usable),
+      providers: [...byProvider.entries()].map(([id, list]) => {
+        const reported = list.map((s) => s.k.rateLimitRemaining).filter((n): n is number => typeof n === "number");
+        const avail = list.filter((s) => s.available).length;
+        return {
+          provider: id,
+          label: providerOf(id).label,
+          available: avail > 0,
+          keys: list.length,
+          availableKeys: avail,
+          rateLimited: list.filter((s) => s.limitedUntil && !s.paused).length,
+          benched: list.filter((s) => s.k.benched && !s.paused).length,
+          paused: list.filter((s) => s.paused).length,
+          nextResetAt: avail > 0 ? null : earliest(list.filter((s) => !s.paused)),
+          remaining: reported.length ? reported.reduce((a, b) => a + b, 0) : null,
+        };
+      }),
+      checkedAt: new Date(now).toISOString(),
+    };
+  }
+
+  /**
    * Every provider's model, and where it comes from — for the admin console's
    * "default models" card. `effective` is exactly what `modelFor` would pick.
    */

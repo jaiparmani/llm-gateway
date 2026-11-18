@@ -76,6 +76,17 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
   const isAdmin = Boolean(deps.adminToken) && timingSafeEqual(bearer, deps.adminToken);
 
   try {
+    // ── availability ────────────────────────────────────────────────────────
+    // Whether any key can serve a call right now, and when the next one frees
+    // up if not. Open to client tokens (not only admin) so a caller can check
+    // before spending a request. Counts and reset times only — no key values.
+    if ((path === "/v1/availability" || path === "/v1/quota") && method === "GET") {
+      if (!isAdmin && !(await deps.store.authenticate(bearer))) {
+        return json({ error: { code: "unauthorized", message: "Send Authorization: Bearer <client token>." } }, 401);
+      }
+      return json(await deps.gateway.availabilityView());
+    }
+
     // ── inference ───────────────────────────────────────────────────────────
     if (path === "/v1/chat/completions" || path === "/v1/json") {
       const client = await deps.store.authenticate(bearer);

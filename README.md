@@ -146,6 +146,7 @@ which key, and the token counts — visible at `/` and `/v1/usage`.
 | `GET /v1/models` · `POST` | Each provider's effective model and any override. `POST {provider, model}` sets one; an empty `model` clears it. Admin token. |
 | `GET /v1/clients` · `POST` · `DELETE /v1/clients/{name}` | Issue and revoke client tokens. Admin token. |
 | `GET /v1/usage` | Accounting per client, per provider, and per key. Admin token. |
+| `GET /v1/availability` (alias `/v1/quota`) | Can a call succeed right now? `{available, keys: {total, usable, available, rateLimited, benched, paused}, nextResetAt, providers: [...]}` — counts and reset times only, never key values. `nextResetAt` is the soonest a rate-limited key frees up, set only when nothing is available. Client token or admin token. |
 | `GET /health` | Public. |
 | `GET /` | The console: add keys, test them, issue tokens, read the ledger. |
 | `GET /chat` | A chat page, on a client token, for actually using the thing. |
