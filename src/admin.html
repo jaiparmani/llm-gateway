@@ -277,7 +277,7 @@
   function startAutoRefresh() {
     stopAutoRefresh();
     const chk = $("#autoToggle");
-    if (chk && chk.checked) autoTimer = setInterval(() => { if (currentPage === "console" && !document.hidden) refreshConsole(); }, 60_000);
+    if (chk && chk.checked) autoTimer = setInterval(() => { if (currentPage === "console" && !document.hidden) refreshConsole(); }, 300_000);
     countdownTimer = setInterval(tickCountdowns, 1000);
   }
   function tickCountdowns() {
@@ -302,7 +302,7 @@
         <span class="dim" id="autoLabel"></span>
         <button class="btn" id="conRefresh" style="font-size:10px;padding:3px 8px">Refresh</button>
         <label class="dim" style="display:flex;align-items:center;gap:4px;cursor:pointer">
-          <input type="checkbox" id="autoToggle" checked> Auto 60s
+          <input type="checkbox" id="autoToggle"> Auto 5m
         </label>
       </div>
       <div class="tl-bar" id="timelineBar">

@@ -22,6 +22,7 @@ function check(label: string, ok: boolean, detail: unknown = "") {
 function withWaitUntil<T extends { store: Store; gateway: Gateway; adminToken: string }>(deps: T) {
   const pending: Promise<unknown>[] = [];
   return {
+    analyticsCacheMs: 0,
     ...deps,
     waitUntil: (p: Promise<unknown>) => { pending.push(p); },
     drain: () => Promise.all(pending).then(() => {}),
@@ -1460,6 +1461,43 @@ console.log("\n── a spent D1 quota is reported as such, not as a generic 500
   }))("GET", "/v1/keys");
   check("any other database error is still the generic, non-leaking 500",
     other.status === 500 && other.body.error.code === "internal", other.raw);
+}
+
+console.log("\n── analytics read the hourly rollup, not the per-call ledger ──");
+{
+  const st = new Store(makeD1(schema));
+  const base = { model: "m1", keyMasked: "k***1", keyId: 1, provider: "groq", inputTokens: 3, outputTokens: 4, error: null, latencyMs: 100 };
+  await st.record({ client: "a", ...base, ok: true, keyAttempts: 1 });
+  await st.record({ client: "a", ...base, ok: true, keyAttempts: 3 });
+  await st.record({ client: "a", ...base, ok: false, keyAttempts: 2, error: "x" });
+  await st.record({ client: "b", ...base, keyId: null, provider: null, keyMasked: null, model: null, ok: false, keyAttempts: null });
+  const sum = await st.summary(24);
+  check("four calls in one hour collapse into two rollup buckets but count as four",
+    sum.calls === 4 && sum.ok === 2 && sum.input_tokens === 12, sum);
+  check("per-client and per-key breakdowns come from the rollup",
+    (sum.byClient as any[]).find((r) => r.client === "a").calls === 3 && (sum.byKey as any[]).length === 1 && (sum.byKey as any[])[0].key_masked === "k***1", sum);
+  check("a request that never reached a key has no provider row", (sum.byProvider as any[]).every((r) => r.provider !== ""), sum.byProvider);
+  const rs = await st.retryStats(24);
+  check("retry economics survive the rollup",
+    rs.total === 4 && rs.first_attempt_ok === 1 && rs.needed_retry === 2 && rs.retry_rescued === 1 && rs.avg_key_attempts === 2, rs);
+  const cost = await st.costAnalytics("provider", 1);
+  check("cost groups a no-key request under null, like before", cost.some((r) => r.group_key === null) && cost.some((r) => r.group_key === "groq"), cost);
+  const dash = await st.dashboardMetrics(24);
+  check("dashboard windows: short ones from the ledger, long ones from the rollup, agreeing",
+    dash.windows.every((w) => w.requests === 4) && dash.tokens.inputLast24h === 12, dash.windows);
+  check("limits view counts per key from the rollup", (await st.usageWindow(24)).byKey[1] === 3);
+
+  // The 60s analytics cache: the second read within the TTL never touches D1.
+  let reads = 0;
+  const countingDb = makeD1(schema);
+  const realPrepare = countingDb.prepare.bind(countingDb);
+  (countingDb as any).prepare = (sql: string) => { if (sql.includes("usage_hourly")) reads++; return realPrepare(sql); };
+  const cStore = new Store(countingDb);
+  const cDeps = { ...withWaitUntil({ store: cStore, gateway: new Gateway(cStore, { defaultModel: "stub/default", upstreamUrl }), adminToken: "admin-t0ken" }), analyticsCacheMs: 60_000 };
+  await reqFor(cDeps)("GET", "/v1/reliability?hours=24");
+  const afterFirst = reads;
+  await reqFor(cDeps)("GET", "/v1/reliability?hours=24");
+  check("a repeat analytics request inside the cache window does no D1 reads", afterFirst > 0 && reads === afterFirst, { afterFirst, reads });
 }
 
 stub.close();

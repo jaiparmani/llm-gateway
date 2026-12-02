@@ -147,6 +147,40 @@ export const DEFAULT_ANALYTICS_HOURS = 24 * 7;
 
 const sinceHours = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
 
+/** The rollup bucket an ISO timestamp falls in: "2026-12-02T18". */
+const hourOf = (iso: string) => iso.slice(0, 13);
+
+/** How long hourly rollup rows are kept — they are tiny, so much longer than the raw ledger. */
+export const ROLLUP_RETENTION_DAYS = 90;
+
+/** Most raw rows a latency-percentile read will look at — see Store.latencyPercentiles. */
+export const LATENCY_SAMPLE = 2000;
+
+/**
+ * The bound parameters for one ledger entry's contribution to its
+ * usage_hourly bucket (everything but the constant `calls = 1`). A request
+ * that never reached a key is bucketed under provider '' and key_id 0 —
+ * the primary key can't hold NULLs meaningfully.
+ */
+function hourlyRow(at: string, e: {
+  client: string; model: string | null; keyMasked: string | null; keyId: number | null; provider: string | null;
+  inputTokens: number | null; outputTokens: number | null; ok: boolean; keyAttempts: number | null; latencyMs?: number | null;
+}): unknown[] {
+  const ok = e.ok ? 1 : 0;
+  const attempts = e.keyAttempts;
+  const hasAttempts = attempts !== null ? 1 : 0;
+  return [
+    hourOf(at), e.client, e.provider ?? "", e.keyId ?? 0, e.model ?? "", e.keyMasked,
+    ok, e.inputTokens ?? 0, e.outputTokens ?? 0,
+    hasAttempts, hasAttempts && ok,
+    attempts === 1 && ok ? 1 : 0,
+    attempts !== null && attempts > 1 ? 1 : 0,
+    attempts !== null && attempts > 1 && ok ? 1 : 0,
+    attempts ?? 0,
+    e.latencyMs ?? 0, e.latencyMs != null ? 1 : 0,
+  ];
+}
+
 export class Store {
   constructor(private db: D1Database) {}
 
@@ -443,19 +477,46 @@ export class Store {
       this.db
         .prepare("UPDATE clients SET calls = calls + 1, last_seen = ? WHERE name = ?")
         .bind(at, entry.client),
+      // The hourly rollup every analytics view reads from — see USAGE_HOURLY.
+      this.db
+        .prepare(
+          `INSERT INTO usage_hourly (hour, client, provider, key_id, model, key_masked, calls, ok,
+                                    input_tokens, output_tokens, attempt_calls, attempt_ok, first_attempt_ok,
+                                    needed_retry, retry_rescued, attempts_sum, latency_sum, latency_n)
+           VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (hour, client, provider, key_id, model) DO UPDATE SET
+             key_masked = COALESCE(excluded.key_masked, key_masked),
+             calls = calls + 1,
+             ok = ok + excluded.ok,
+             input_tokens = input_tokens + excluded.input_tokens,
+             output_tokens = output_tokens + excluded.output_tokens,
+             attempt_calls = attempt_calls + excluded.attempt_calls,
+             attempt_ok = attempt_ok + excluded.attempt_ok,
+             first_attempt_ok = first_attempt_ok + excluded.first_attempt_ok,
+             needed_retry = needed_retry + excluded.needed_retry,
+             retry_rescued = retry_rescued + excluded.retry_rescued,
+             attempts_sum = attempts_sum + excluded.attempts_sum,
+             latency_sum = latency_sum + excluded.latency_sum,
+             latency_n = latency_n + excluded.latency_n`,
+        )
+        .bind(...hourlyRow(at, entry)),
     ]);
   }
 
   /**
-   * Deletes ledger rows older than `days`. Keeps the table — and so every
-   * analytics query and D1's row-read bill — bounded. Walks only the rows
-   * it deletes, via the `usage_at` index. Called opportunistically from
-   * the router, off the response path.
+   * Deletes ledger rows older than `days`, and rollup rows older than
+   * `ROLLUP_RETENTION_DAYS`. Keeps both tables — and so D1's row-read bill —
+   * bounded. Each delete walks only the rows it removes. Called
+   * opportunistically from the router, off the response path.
    */
   async pruneUsage(days = USAGE_RETENTION_DAYS): Promise<number> {
     const result = await this.db
       .prepare("DELETE FROM usage WHERE at < ?")
       .bind(sinceHours(days * 24))
+      .run();
+    await this.db
+      .prepare("DELETE FROM usage_hourly WHERE hour < ?")
+      .bind(hourOf(sinceHours(ROLLUP_RETENTION_DAYS * 24)))
       .run();
     return result.meta.changes ?? 0;
   }
@@ -468,15 +529,14 @@ export class Store {
     return (results ?? []) as Record<string, unknown>[];
   }
 
-  /** Calls in the trailing `hours` window, grouped by key and by provider — the raw material for "how close to a limit" without ever guessing what that limit is. */
+  /** Calls in the trailing `hours` window, grouped by key and by provider — the raw material for "how close to a limit" without ever guessing what that limit is. Read from the hourly rollup, so the window starts at the top of its first hour. */
   async usageWindow(hours: number): Promise<{ byKey: Record<number, number>; byProvider: Record<string, number> }> {
-    const since = new Date(Date.now() - hours * 3_600_000).toISOString();
     const { results } = await this.db
       .prepare(
-        `SELECT key_id, provider, COUNT(*) AS calls
-           FROM usage INDEXED BY usage_at WHERE at >= ? AND key_id IS NOT NULL GROUP BY key_id, provider`,
+        `SELECT key_id, provider, SUM(calls) AS calls
+           FROM usage_hourly WHERE hour >= ? AND key_id != 0 GROUP BY key_id, provider`,
       )
-      .bind(since)
+      .bind(hourOf(sinceHours(hours)))
       .all<{ key_id: number; provider: string; calls: number }>();
     const byKey: Record<number, number> = {};
     const byProvider: Record<string, number> = {};
@@ -488,45 +548,43 @@ export class Store {
   }
 
   /**
-   * Totals and breakdowns over the trailing `hours` (default a week), not
-   * all time. Every query here is pinned to the `usage_at` index: left to
-   * itself SQLite answers `GROUP BY client` by walking the (client, at)
-   * index end to end — the whole table — and the console polling these
-   * every 30s is what blew through D1's free daily read quota.
+   * Totals and breakdowns over the trailing `hours` (default a week), read
+   * from the hourly rollup: a few rows per hour however busy the gateway
+   * gets, where the raw ledger is one row per call. Scanning the raw ledger
+   * from a console polling every 30s is what used up D1's free daily read
+   * quota on 2026-12-02.
    */
   async summary(hours = DEFAULT_ANALYTICS_HOURS): Promise<Record<string, unknown>> {
-    const since = sinceHours(hours);
+    const since = hourOf(sinceHours(hours));
     const totals = await this.db
       .prepare(
-        `SELECT COUNT(*) AS calls, COALESCE(SUM(ok), 0) AS ok,
+        `SELECT COALESCE(SUM(calls), 0) AS calls, COALESCE(SUM(ok), 0) AS ok,
                 COALESCE(SUM(input_tokens), 0) AS input_tokens,
                 COALESCE(SUM(output_tokens), 0) AS output_tokens
-           FROM usage INDEXED BY usage_at WHERE at >= ?`,
+           FROM usage_hourly WHERE hour >= ?`,
       )
       .bind(since)
       .first<Record<string, number>>();
     const { results: byClient } = await this.db
-      .prepare("SELECT client, COUNT(*) AS calls, COALESCE(SUM(ok), 0) AS ok FROM usage INDEXED BY usage_at WHERE at >= ? GROUP BY client ORDER BY calls DESC")
+      .prepare("SELECT client, SUM(calls) AS calls, SUM(ok) AS ok FROM usage_hourly WHERE hour >= ? GROUP BY client ORDER BY calls DESC")
       .bind(since)
       .all();
-    // provider/key_id are null on a request that never reached a key (no
+    // provider/key_id are '' / 0 on a request that never reached a key (no
     // keys configured, every provider paused) — excluded here since there is
     // nothing to attribute a breakdown row to.
     const { results: byProvider } = await this.db
       .prepare(
-        `SELECT provider, COUNT(*) AS calls, COALESCE(SUM(ok), 0) AS ok,
-                COALESCE(SUM(input_tokens), 0) AS input_tokens,
-                COALESCE(SUM(output_tokens), 0) AS output_tokens
-           FROM usage INDEXED BY usage_at WHERE at >= ? AND provider IS NOT NULL GROUP BY provider ORDER BY calls DESC`,
+        `SELECT provider, SUM(calls) AS calls, SUM(ok) AS ok,
+                SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens
+           FROM usage_hourly WHERE hour >= ? AND provider != '' GROUP BY provider ORDER BY calls DESC`,
       )
       .bind(since)
       .all();
     const { results: byKey } = await this.db
       .prepare(
-        `SELECT key_id, key_masked, provider, COUNT(*) AS calls, COALESCE(SUM(ok), 0) AS ok,
-                COALESCE(SUM(input_tokens), 0) AS input_tokens,
-                COALESCE(SUM(output_tokens), 0) AS output_tokens
-           FROM usage INDEXED BY usage_at WHERE at >= ? AND key_id IS NOT NULL GROUP BY key_id ORDER BY calls DESC`,
+        `SELECT key_id, MAX(key_masked) AS key_masked, provider, SUM(calls) AS calls, SUM(ok) AS ok,
+                SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens
+           FROM usage_hourly WHERE hour >= ? AND key_id != 0 GROUP BY key_id ORDER BY calls DESC`,
       )
       .bind(since)
       .all();
@@ -539,70 +597,63 @@ export class Store {
     };
   }
 
-  /** Latency percentiles from the trailing `hours` window — p50, p95, p99, and the raw values for charting. */
+  /**
+   * Latency percentiles from the trailing `hours` window — p50, p95, p99,
+   * and the raw values for charting. Percentiles can't come from a rollup,
+   * so this reads raw rows, but at most `LATENCY_SAMPLE` of the most recent
+   * ones: the read cost is capped no matter how busy the window was.
+   * `count` is the sample size.
+   */
   async latencyPercentiles(hours: number): Promise<{
     p50: number | null; p95: number | null; p99: number | null; count: number;
     recent: { at: string; latencyMs: number; ok: boolean; provider: string | null }[];
   }> {
-    const since = new Date(Date.now() - hours * 3_600_000).toISOString();
+    const since = sinceHours(hours);
     const { results } = await this.db
       .prepare(
-        `SELECT latency_ms FROM usage
+        `SELECT at, latency_ms, ok, provider FROM usage INDEXED BY usage_at
           WHERE at >= ? AND latency_ms IS NOT NULL
-          ORDER BY latency_ms`,
+          ORDER BY at DESC LIMIT ?`,
       )
-      .bind(since)
-      .all<{ latency_ms: number }>();
-    const values = (results ?? []).map((r) => r.latency_ms);
-    const pct = (p: number) => values.length ? values[Math.min(Math.floor(values.length * p), values.length - 1)]! : null;
-
-    const { results: recentRows } = await this.db
-      .prepare(
-        `SELECT at, latency_ms, ok, provider FROM usage
-          WHERE at >= ? AND latency_ms IS NOT NULL
-          ORDER BY at DESC LIMIT 50`,
-      )
-      .bind(since)
+      .bind(since, LATENCY_SAMPLE)
       .all<{ at: string; latency_ms: number; ok: number; provider: string | null }>();
-
+    const rows = results ?? [];
+    const values = rows.map((r) => r.latency_ms).sort((a, b) => a - b);
+    const pct = (p: number) => values.length ? values[Math.min(Math.floor(values.length * p), values.length - 1)]! : null;
     return {
       p50: pct(0.5),
       p95: pct(0.95),
       p99: pct(0.99),
       count: values.length,
-      recent: (recentRows ?? []).map((r) => ({
+      recent: rows.slice(0, 50).map((r) => ({
         at: r.at, latencyMs: r.latency_ms, ok: r.ok === 1, provider: r.provider,
       })),
     };
   }
 
-  /** Retry economics over the trailing `hours` (default a week) — see `summary` for why it's windowed and index-pinned. */
+  /** Retry economics over the trailing `hours` (default a week), from the hourly rollup — see `summary`. */
   async retryStats(hours = DEFAULT_ANALYTICS_HOURS): Promise<Record<string, unknown>> {
-    const since = sinceHours(hours);
+    const since = hourOf(sinceHours(hours));
     const totals = await this.db
       .prepare(
         `SELECT
-            COUNT(*) AS total,
+            COALESCE(SUM(calls), 0) AS total,
             COALESCE(SUM(ok), 0) AS ok,
-            COALESCE(SUM(CASE WHEN key_attempts IS NOT NULL THEN 1 ELSE 0 END), 0) AS with_key_attempts,
-            COALESCE(SUM(CASE WHEN key_attempts IS NOT NULL AND ok = 1 THEN 1 ELSE 0 END), 0) AS ok_with_key_attempts,
-            COALESCE(SUM(CASE WHEN key_attempts = 1 AND ok = 1 THEN 1 ELSE 0 END), 0) AS first_attempt_ok,
-            COALESCE(SUM(CASE WHEN key_attempts > 1 THEN 1 ELSE 0 END), 0) AS needed_retry,
-            COALESCE(SUM(CASE WHEN key_attempts > 1 AND ok = 1 THEN 1 ELSE 0 END), 0) AS retry_rescued,
-            COALESCE(AVG(key_attempts), 0) AS avg_key_attempts
-          FROM usage INDEXED BY usage_at WHERE at >= ? AND client NOT LIKE 'gateway:%'`,
+            COALESCE(SUM(attempt_calls), 0) AS with_key_attempts,
+            COALESCE(SUM(attempt_ok), 0) AS ok_with_key_attempts,
+            COALESCE(SUM(first_attempt_ok), 0) AS first_attempt_ok,
+            COALESCE(SUM(needed_retry), 0) AS needed_retry,
+            COALESCE(SUM(retry_rescued), 0) AS retry_rescued,
+            COALESCE(SUM(attempts_sum) * 1.0 / NULLIF(SUM(attempt_calls), 0), 0) AS avg_key_attempts
+          FROM usage_hourly WHERE hour >= ? AND client NOT LIKE 'gateway:%'`,
       )
       .bind(since)
       .first<Record<string, number>>();
     const { results: byProvider } = await this.db
       .prepare(
-        `SELECT
-            provider,
-            COUNT(*) AS total,
-            COALESCE(SUM(CASE WHEN key_attempts = 1 AND ok = 1 THEN 1 ELSE 0 END), 0) AS first_attempt_ok,
-            COALESCE(SUM(CASE WHEN key_attempts > 1 THEN 1 ELSE 0 END), 0) AS needed_retry,
-            COALESCE(SUM(CASE WHEN key_attempts > 1 AND ok = 1 THEN 1 ELSE 0 END), 0) AS retry_rescued
-          FROM usage INDEXED BY usage_at WHERE at >= ? AND provider IS NOT NULL AND client NOT LIKE 'gateway:%'
+        `SELECT provider, SUM(calls) AS total, SUM(first_attempt_ok) AS first_attempt_ok,
+                SUM(needed_retry) AS needed_retry, SUM(retry_rescued) AS retry_rescued
+          FROM usage_hourly WHERE hour >= ? AND provider != '' AND client NOT LIKE 'gateway:%'
           GROUP BY provider ORDER BY total DESC`,
       )
       .bind(since)
@@ -619,6 +670,25 @@ export class Store {
 
   // ── dashboard ─────────────────────────────────────────────────────────
 
+  /**
+   * Request counts for one trailing window. Windows up to an hour read the
+   * raw ledger (exact, and only an hour of rows); longer ones read the
+   * hourly rollup (counted from the top of the first hour).
+   */
+  private async windowCounts(ms: number): Promise<{ reqs: number; ok: number }> {
+    const since = new Date(Date.now() - ms).toISOString();
+    const row = ms <= 3_600_000
+      ? await this.db
+          .prepare("SELECT COUNT(*) AS reqs, COALESCE(SUM(ok), 0) AS ok FROM usage INDEXED BY usage_at WHERE at >= ?")
+          .bind(since)
+          .first<{ reqs: number; ok: number }>()
+      : await this.db
+          .prepare("SELECT COALESCE(SUM(calls), 0) AS reqs, COALESCE(SUM(ok), 0) AS ok FROM usage_hourly WHERE hour >= ?")
+          .bind(hourOf(since))
+          .first<{ reqs: number; ok: number }>();
+    return { reqs: row?.reqs ?? 0, ok: row?.ok ?? 0 };
+  }
+
   async dashboardMetrics(hours?: number): Promise<{
     windows: { label: string; requests: number; ok: number; errorRate: number }[];
     latency: { p50: number | null; p95: number | null; p99: number | null };
@@ -632,21 +702,13 @@ export class Store {
         : [{ label: "1h", ms: 3_600_000 }, { label: "24h", ms: 86_400_000 }, { label: h + "h", ms: h * 3_600_000 }];
     const windows = [];
     for (const w of windowDefs) {
-      const since = new Date(Date.now() - w.ms).toISOString();
-      const row = await this.db
-        .prepare("SELECT COUNT(*) AS reqs, COALESCE(SUM(ok), 0) AS ok FROM usage WHERE at >= ?")
-        .bind(since)
-        .first<{ reqs: number; ok: number }>();
-      const reqs = row?.reqs ?? 0;
-      const ok = row?.ok ?? 0;
+      const { reqs, ok } = await this.windowCounts(w.ms);
       windows.push({ label: w.label, requests: reqs, ok, errorRate: reqs ? 1 - ok / reqs : 0 });
     }
     const latency = await this.latencyPercentiles(h);
-    const tokenMs = h * 3_600_000;
-    const sinceTokens = new Date(Date.now() - tokenMs).toISOString();
     const tokens = await this.db
-      .prepare("SELECT COALESCE(SUM(input_tokens), 0) AS i, COALESCE(SUM(output_tokens), 0) AS o FROM usage WHERE at >= ?")
-      .bind(sinceTokens)
+      .prepare("SELECT COALESCE(SUM(input_tokens), 0) AS i, COALESCE(SUM(output_tokens), 0) AS o FROM usage_hourly WHERE hour >= ?")
+      .bind(hourOf(sinceHours(h)))
       .first<{ i: number; o: number }>();
     return {
       windows,
@@ -721,20 +783,22 @@ export class Store {
   }
 
   async costAnalytics(groupBy: "client" | "provider" | "model", days: number): Promise<Record<string, unknown>[]> {
-    const since = new Date(Date.now() - days * 86_400_000).toISOString();
-    const col = groupBy === "client" ? "u.client" : groupBy === "provider" ? "u.provider" : "u.model";
+    const since = hourOf(sinceHours(days * 24));
+    const col = groupBy === "client" ? "u.client" : groupBy === "provider" ? "NULLIF(u.provider, '')" : "NULLIF(u.model, '')";
+    // From the hourly rollup — see `summary`. Each rollup row is one model
+    // on one key, so pricing still applies per model.
     const { results } = await this.db
       .prepare(
-        `SELECT ${col} AS group_key, COUNT(*) AS requests,
+        `SELECT ${col} AS group_key, SUM(u.calls) AS requests,
                 COALESCE(SUM(u.input_tokens), 0) AS input_tokens,
                 COALESCE(SUM(u.output_tokens), 0) AS output_tokens,
                 COALESCE(SUM(
-                  (COALESCE(u.input_tokens, 0) * COALESCE(p.input_price_per_m, 0) +
-                   COALESCE(u.output_tokens, 0) * COALESCE(p.output_price_per_m, 0)) / 1000000.0
+                  (u.input_tokens * COALESCE(p.input_price_per_m, 0) +
+                   u.output_tokens * COALESCE(p.output_price_per_m, 0)) / 1000000.0
                 ), 0) AS estimated_cost
-           FROM usage AS u INDEXED BY usage_at
+           FROM usage_hourly u
            LEFT JOIN model_pricing p ON u.provider = p.provider AND u.model = p.model
-          WHERE u.at >= ?
+          WHERE u.hour >= ?
           GROUP BY ${col}
           ORDER BY estimated_cost DESC`,
       )

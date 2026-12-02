@@ -29,6 +29,30 @@ export interface RouterDeps {
    * the Response. Passed straight through from the Worker's own `ctx.waitUntil`.
    */
   waitUntil: (promise: Promise<unknown>) => void;
+  /**
+   * How long an analytics answer (summary, reliability, latency, dashboard,
+   * cost) is reused within one Worker isolate. Default 60s: several console
+   * tabs, or a refresh-happy admin, then cost one set of D1 reads a minute
+   * instead of one per page load. Tests pass 0.
+   */
+  analyticsCacheMs?: number;
+}
+
+/** Per-store so two gateways in one process (tests) never share answers. */
+const analyticsCache = new WeakMap<Store, Map<string, { at: number; value: Promise<unknown> }>>();
+
+/** Memoises one analytics read for `deps.analyticsCacheMs`. A failed read is never cached. */
+function cachedAnalytics<T>(deps: RouterDeps, key: string, read: () => Promise<T>): Promise<T> {
+  const ttl = deps.analyticsCacheMs ?? 60_000;
+  if (ttl <= 0) return read();
+  let byKey = analyticsCache.get(deps.store);
+  if (!byKey) analyticsCache.set(deps.store, (byKey = new Map()));
+  const hit = byKey.get(key);
+  if (hit && Date.now() - hit.at < ttl) return hit.value as Promise<T>;
+  const value = read();
+  byKey.set(key, { at: Date.now(), value });
+  value.catch(() => { if (byKey!.get(key)?.value === value) byKey!.delete(key); });
+  return value;
 }
 
 export async function handle(request: Request, deps: RouterDeps): Promise<Response> {
@@ -455,7 +479,7 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
 
     if (path === "/v1/usage" && method === "GET") {
       return json({
-        summary: await deps.store.summary(hoursParam(url) ?? undefined),
+        summary: await cachedAnalytics(deps, `summary:${hoursParam(url)}`, () => deps.store.summary(hoursParam(url) ?? undefined)),
         recent: await deps.store.usage(Number(url.searchParams.get("limit") ?? 50) || 50),
       });
     }
@@ -469,7 +493,7 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
     // Retry economics — raw counts; see Store.retryStats for the honest
     // "without retries vs. with retries" reasoning.
     if (path === "/v1/reliability" && method === "GET") {
-      return json(await deps.store.retryStats(hoursParam(url) ?? undefined));
+      return json(await cachedAnalytics(deps, `retry:${hoursParam(url)}`, () => deps.store.retryStats(hoursParam(url) ?? undefined)));
     }
 
     // The gateway reasoning about its own ledger — on demand only, so it
@@ -478,7 +502,7 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
     // Latency percentiles for the monitoring UI.
     if (path === "/v1/latency" && method === "GET") {
       const hours = Number(url.searchParams.get("hours") ?? 24) || 24;
-      return json(await deps.store.latencyPercentiles(hours));
+      return json(await cachedAnalytics(deps, `latency:${hours}`, () => deps.store.latencyPercentiles(hours)));
     }
 
     if (path === "/v1/insights" && method === "POST") {
@@ -533,7 +557,7 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
     // ── dashboard ──────────────────────────────────────────────────────────
     if (path === "/v1/dashboard" && method === "GET") {
       const hours = url.searchParams.get("hours") ? Number(url.searchParams.get("hours")) : undefined;
-      const metrics = await deps.store.dashboardMetrics(hours);
+      const metrics = await cachedAnalytics(deps, `dashboard:${hours}`, () => deps.store.dashboardMetrics(hours));
       const keys = await deps.store.publicKeys();
       const pausedProviders = await deps.store.pausedProviders();
       const nowMs = Date.now();
@@ -595,7 +619,7 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
     if (path === "/v1/analytics/cost" && method === "GET") {
       const groupBy = url.searchParams.get("group_by") as "client" | "provider" | "model" || "provider";
       const days = Number(url.searchParams.get("days") ?? 30) || 30;
-      return json({ data: await deps.store.costAnalytics(groupBy, days) });
+      return json({ data: await cachedAnalytics(deps, `cost:${groupBy}:${days}`, () => deps.store.costAnalytics(groupBy, days)) });
     }
 
     // ── applications ────────────────────────────────────────────────────────
@@ -823,9 +847,9 @@ function jsonWithRequestId(data: unknown, status: number, requestId: string): Re
  */
 async function insightsContext(deps: RouterDeps) {
   const [summary, limits, reliability, recent, clients] = await Promise.all([
-    deps.store.summary(),
+    cachedAnalytics(deps, "summary:null", () => deps.store.summary()),
     deps.gateway.limitsView(),
-    deps.store.retryStats(),
+    cachedAnalytics(deps, "retry:null", () => deps.store.retryStats()),
     deps.store.usage(25),
     deps.store.clients(),
   ]);

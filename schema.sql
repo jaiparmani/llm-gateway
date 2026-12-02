@@ -114,9 +114,39 @@ CREATE TABLE IF NOT EXISTS usage (
 CREATE INDEX IF NOT EXISTS usage_at ON usage (at DESC);
 CREATE INDEX IF NOT EXISTS usage_request_id ON usage (request_id);
 CREATE INDEX IF NOT EXISTS usage_client_at ON usage (client, at DESC);
-CREATE INDEX IF NOT EXISTS usage_provider_at ON usage (provider, at DESC);
-CREATE INDEX IF NOT EXISTS usage_ok_at ON usage (ok, at DESC);
-CREATE INDEX IF NOT EXISTS usage_error_code_at ON usage (error_code, at DESC);
+-- (No provider/ok/error_code indexes: each costs a written row per call on
+-- D1's free write quota, and every query that filtered on them is bounded by
+-- time and retention anyway — see migrations/0011.)
+
+-- One row per (hour, client, provider, key, model): the running totals every
+-- analytics view reads (summary, reliability, cost, dashboard windows,
+-- limits). Upserted in the same batch as each usage row. Reading a week of
+-- this is a few hundred rows however busy the gateway is, where the raw
+-- ledger is one row per call. WITHOUT ROWID so the table itself is ordered by
+-- hour and a window is a range read with no secondary index to write.
+-- provider '' / key_id 0 / model '' mean "none" (a request that never reached
+-- a key), since NULLs make a poor primary key.
+CREATE TABLE IF NOT EXISTS usage_hourly (
+    hour             TEXT    NOT NULL,           -- "2026-12-02T18", UTC
+    client           TEXT    NOT NULL,
+    provider         TEXT    NOT NULL DEFAULT '',
+    key_id           INTEGER NOT NULL DEFAULT 0,
+    model            TEXT    NOT NULL DEFAULT '',
+    key_masked       TEXT,
+    calls            INTEGER NOT NULL DEFAULT 0,
+    ok               INTEGER NOT NULL DEFAULT 0,
+    input_tokens     INTEGER NOT NULL DEFAULT 0,
+    output_tokens    INTEGER NOT NULL DEFAULT 0,
+    attempt_calls    INTEGER NOT NULL DEFAULT 0, -- calls with a known key_attempts
+    attempt_ok       INTEGER NOT NULL DEFAULT 0,
+    first_attempt_ok INTEGER NOT NULL DEFAULT 0,
+    needed_retry     INTEGER NOT NULL DEFAULT 0,
+    retry_rescued    INTEGER NOT NULL DEFAULT 0,
+    attempts_sum     INTEGER NOT NULL DEFAULT 0,
+    latency_sum      INTEGER NOT NULL DEFAULT 0,
+    latency_n        INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (hour, client, provider, key_id, model)
+) WITHOUT ROWID;
 
 -- Model pricing for cost estimation.
 CREATE TABLE IF NOT EXISTS model_pricing (
