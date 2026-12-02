@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS clients (
     token_hash TEXT    NOT NULL,
     calls      INTEGER NOT NULL DEFAULT 0,
     last_seen  TEXT,
-    created_at TEXT    NOT NULL
+    created_at TEXT    NOT NULL,
+    paused_at  TEXT
 );
 
 -- One row per provider with a model set from the admin console, overriding

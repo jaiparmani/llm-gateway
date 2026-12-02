@@ -89,10 +89,12 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
 
     // ── inference ───────────────────────────────────────────────────────────
     if (path === "/v1/chat/completions" || path === "/v1/json") {
-      const client = await deps.store.authenticate(bearer);
-      if (!client) {
+      const auth = await deps.store.authenticateClient(bearer);
+      if (!auth) {
         return json({ error: { code: "unauthorized", message: "Send Authorization: Bearer <client token>." } }, 401);
       }
+      if (auth.paused) return clientPausedResponse(auth.name);
+      const client = auth.name;
       const rateCheck = await deps.store.checkClientRate(client);
       if (!rateCheck.allowed) {
         return new Response(JSON.stringify({ error: { code: "rate_limited", message: "Client rate limit exceeded." } }, null, 2), {
@@ -193,10 +195,12 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
 
     // ── intent classification ──────────────────────────────────────────────
     if (path === "/v1/intent" && method === "POST") {
-      const client = await deps.store.authenticate(bearer);
-      if (!client) {
+      const auth = await deps.store.authenticateClient(bearer);
+      if (!auth) {
         return json({ error: { code: "unauthorized", message: "Send Authorization: Bearer <client token>." } }, 401);
       }
+      if (auth.paused) return clientPausedResponse(auth.name);
+      const client = auth.name;
       const rateCheck2 = await deps.store.checkClientRate(client);
       if (!rateCheck2.allowed) {
         return new Response(JSON.stringify({ error: { code: "rate_limited", message: "Client rate limit exceeded." } }, null, 2), {
@@ -237,10 +241,12 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
 
     // OpenAI-compatible embeddings.
     if (path === "/v1/embeddings" && method === "POST") {
-      const client = await deps.store.authenticate(bearer);
-      if (!client) {
+      const auth = await deps.store.authenticateClient(bearer);
+      if (!auth) {
         return json({ error: { code: "unauthorized", message: "Send Authorization: Bearer <client token>." } }, 401);
       }
+      if (auth.paused) return clientPausedResponse(auth.name);
+      const client = auth.name;
       const rateCheck3 = await deps.store.checkClientRate(client);
       if (!rateCheck3.allowed) {
         return new Response(JSON.stringify({ error: { code: "rate_limited", message: "Client rate limit exceeded." } }, null, 2), {
@@ -431,6 +437,14 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
         },
         201,
       );
+    }
+
+    const clientPauseMatch = /^\/v1\/clients\/([^/]+)\/(pause|resume)$/.exec(path);
+    if (clientPauseMatch && method === "POST") {
+      const name = decodeURIComponent(clientPauseMatch[1]!);
+      const paused = clientPauseMatch[2] === "pause";
+      const ok = await deps.store.setClientPaused(name, paused);
+      return json(ok ? { ok: true, client: name, paused } : { error: { code: "not_found", message: "No client with that name." } }, ok ? 200 : 404);
     }
 
     const clientMatch = /^\/v1\/clients\/([^/]+)$/.exec(path);
@@ -826,6 +840,11 @@ const CORS: Record<string, string> = {
   "access-control-allow-headers": "authorization, content-type",
   "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
 };
+
+/** A paused client still authenticates, but every call is refused until it is resumed. */
+function clientPausedResponse(name: string): Response {
+  return json({ error: { code: "client_paused", message: `Client "${name}" is paused. Resume it from the console.` } }, 403);
+}
 
 function json(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data, null, 2), {

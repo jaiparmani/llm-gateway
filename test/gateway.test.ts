@@ -327,6 +327,24 @@ check("a revoked client is locked out immediately", await (async () => {
   return (await req("POST", "/v1/json", { messages: [{ role: "user", content: "x" }] }, t)).status === 401;
 })());
 
+check("a paused client is refused with client_paused, and served again once resumed", await (async () => {
+  const t = (await req("POST", "/v1/clients", { name: "pauseme" })).body.token;
+  const call = () => req("POST", "/v1/json", { messages: [{ role: "user", content: "x" }] }, t);
+  const p = await req("POST", "/v1/clients/pauseme/pause");
+  const listed = (await req("GET", "/v1/clients")).body.clients.find((c: any) => c.name === "pauseme");
+  const blocked = await call();
+  const emb = await req("POST", "/v1/embeddings", { input: "x" }, t);
+  await req("POST", "/v1/clients/pauseme/resume");
+  const after = await call();
+  await req("DELETE", "/v1/clients/pauseme");
+  return p.status === 200 && Boolean(listed?.paused_at) &&
+    blocked.status === 403 && blocked.body.error.code === "client_paused" &&
+    emb.status === 403 && after.status !== 403 && after.status !== 401;
+})());
+check("pausing an unknown client is a 404", (await req("POST", "/v1/clients/nobody/pause")).status === 404);
+check("pausing a client needs the admin token",
+  (await req("POST", "/v1/clients/brain/pause", undefined, brainToken)).status === 401);
+
 const usage = await req("GET", "/v1/usage");
 check("usage is recorded per client",
   (usage.body.summary.byClient as any[]).some((c) => c.client === "brain" && c.calls > 0), usage.body.summary);

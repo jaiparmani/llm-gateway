@@ -697,7 +697,7 @@
             <div class="card"><p class="label">Clients</p>
               <div class="row" style="margin-bottom:8px"><input id="clientName" class="inp grow" placeholder="Name" autocomplete="off"><button class="btn primary" id="mkClient" style="font-size:10px">Issue token</button></div>
               <div id="clientOut"></div>
-              <div id="clientsList">${clients.clients.length ? clients.clients.map((x) => `<div class="item"><div class="grow"><b>${esc(x.name)}</b><span class="dim" style="margin-left:6px">${x.calls} call${x.calls === 1 ? "" : "s"}${x.last_seen ? " · " + ago(x.last_seen) : " · never"}</span></div><button class="btn danger" data-revoke="${esc(x.name)}" style="font-size:10px">Revoke</button></div>`).join("") : '<p class="dim" style="padding:6px 0">No clients yet.</p>'}</div>
+              <div id="clientsList">${clients.clients.length ? clients.clients.map((x) => `<div class="item"><div class="grow"><b>${esc(x.name)}</b><span class="dim" style="margin-left:6px">${x.calls} call${x.calls === 1 ? "" : "s"}${x.last_seen ? " · " + ago(x.last_seen) : " · never"}</span>${x.paused_at ? '<span class="tag" style="margin-left:6px;background:rgba(239,95,123,.1);color:var(--rose)">paused</span>' : ""}</div><button class="btn" data-client-toggle="${esc(x.name)}" data-paused="${Boolean(x.paused_at)}" style="font-size:10px">${x.paused_at ? "Resume" : "Pause"}</button><button class="btn danger" data-revoke="${esc(x.name)}" style="font-size:10px">Revoke</button></div>`).join("") : '<p class="dim" style="padding:6px 0">No clients yet.</p>'}</div>
             </div>
             <div class="card"><p class="label">Models</p>
               ${models.models.map((x) => `<div class="item" style="flex-direction:column;align-items:stretch;gap:6px">
@@ -831,6 +831,7 @@ OPENAI_API_KEY=lgw_YOUR_CLIENT_TOKEN<button class="btn copy-btn" onclick="naviga
           newClient.querySelector("[data-revoke]").onclick = async () => { if (!confirm('Revoke "' + name + '"?')) return; try { await api("/v1/clients/" + encodeURIComponent(name), { method: "DELETE" }); pageLoaders.config(); } catch (e) { alert(e.message); } };
         } catch (e) { $("#clientOut").innerHTML = `<span class="bad" style="font-size:11px">${esc(e.message)}</span>`; }
       };
+      $$("[data-client-toggle]").forEach((b) => (b.onclick = async () => { b.disabled = true; try { await api("/v1/clients/" + encodeURIComponent(b.dataset.clientToggle) + "/" + (b.dataset.paused === "true" ? "resume" : "pause"), { method: "POST" }); pageLoaders.config(); } catch (e) { alert(e.message); b.disabled = false; } }));
       $$("[data-revoke]").forEach((b) => (b.onclick = async () => { if (!confirm('Revoke "' + b.dataset.revoke + '"?')) return; try { await api("/v1/clients/" + encodeURIComponent(b.dataset.revoke), { method: "DELETE" }); pageLoaders.config(); } catch (e) { alert(e.message); } }));
 
       // Models

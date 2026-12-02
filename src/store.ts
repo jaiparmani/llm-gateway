@@ -72,6 +72,8 @@ export interface ClientRow {
   calls: number;
   last_seen: string | null;
   created_at: string;
+  /** Set while the client is paused: its token is kept but every call is refused. */
+  paused_at: string | null;
 }
 
 /** Never show a whole key. Same shape as the Django side this replaces. */
@@ -350,17 +352,30 @@ export class Store {
 
   /** Client name for a token, or null. Looked up by hash, never by comparison. */
   async authenticate(token: string): Promise<string | null> {
+    return (await this.authenticateClient(token))?.name ?? null;
+  }
+
+  /** Like authenticate(), but also says whether the client is paused. */
+  async authenticateClient(token: string): Promise<{ name: string; paused: boolean } | null> {
     if (!token) return null;
     const row = await this.db
-      .prepare("SELECT name FROM clients WHERE token_hash = ?")
+      .prepare("SELECT name, paused_at FROM clients WHERE token_hash = ?")
       .bind(await hashToken(token))
-      .first<{ name: string }>();
-    return row?.name ?? null;
+      .first<{ name: string; paused_at: string | null }>();
+    return row ? { name: row.name, paused: Boolean(row.paused_at) } : null;
+  }
+
+  /** Pauses or resumes a client without touching its token. False if no such client. */
+  async setClientPaused(name: string, paused: boolean): Promise<boolean> {
+    const result = paused
+      ? await this.db.prepare("UPDATE clients SET paused_at = COALESCE(paused_at, ?) WHERE name = ?").bind(now(), name).run()
+      : await this.db.prepare("UPDATE clients SET paused_at = NULL WHERE name = ?").bind(name).run();
+    return (result.meta.changes ?? 0) > 0;
   }
 
   async clients(): Promise<ClientRow[]> {
     const { results } = await this.db
-      .prepare("SELECT name, calls, last_seen, created_at FROM clients ORDER BY name")
+      .prepare("SELECT name, calls, last_seen, created_at, paused_at FROM clients ORDER BY name")
       .all<ClientRow>();
     return results ?? [];
   }
