@@ -50,7 +50,9 @@ export const PROVIDERS: Record<string, ProviderDef> = {
     // Gemini's OpenAI-compatible endpoint — same request/response shape as
     // everything else here, so nothing in gateway.ts had to change for it.
     upstreamUrl: "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-    defaultModel: "gemini-2.0-flash",
+    // gemini-2.0-flash was shut down (404s now). gemini-3.8-flash is a Stable
+    // card on aistudio.google.com/docs/models and is what the 404 itself names.
+    defaultModel: "gemini-3.8-flash",
     // Google has been rolling new AI Studio keys out with an "AQ." prefix
     // since mid-2026, replacing the legacy "AIza" format — both still get
     // issued depending on the account, so both are accepted here. AQ. keys

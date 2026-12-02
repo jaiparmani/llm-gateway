@@ -16,7 +16,7 @@ DEFAULT_MODEL = "openrouter/free"
 
 # Every other provider already has a sane free-tier default in
 # src/providers.ts. Uncomment and set only to override one:
-# DEFAULT_MODEL_GEMINI = "gemini-2.0-flash"
+# DEFAULT_MODEL_GEMINI = "gemini-3.8-flash"
 # DEFAULT_MODEL_GROQ = "openai/gpt-oss-120b"
 # DEFAULT_MODEL_CEREBRAS = "llama3.3-70b"
 # DEFAULT_MODEL_MISTRAL = "mistral-small-latest"
