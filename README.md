@@ -48,13 +48,16 @@ worth a second implementation to keep in sync.
 
 ## What it actually does for you
 
-**Five free providers, one queue.** [`src/providers.ts`](src/providers.ts) holds the
+**Seven free providers, one queue.** [`src/providers.ts`](src/providers.ts) holds the
 registry — OpenRouter, [Google Gemini](https://ai.google.dev/), [Groq](https://groq.com/),
-[Cerebras](https://cerebras.ai/), and [Mistral](https://mistral.ai/) — each just an
-upstream URL, a default model, and what a key for it looks like. All five speak the same
+[Cerebras](https://cerebras.ai/), [Mistral](https://mistral.ai/),
+[NVIDIA NIM](https://build.nvidia.com/) and
+[Cloudflare Workers AI](https://developers.cloudflare.com/workers-ai/) — each just an
+upstream URL, a default model, and what a key for it looks like. (A Cloudflare key is
+entered as `ACCOUNT_ID:API_TOKEN`, since its URL carries the account ID.) All of them speak the same
 shape (Bearer auth, `{model, messages}` in, OpenAI-style `{choices, usage, model}` out),
-which is what lets one rotation loop and one `post()` serve every one of them. Adding a
-sixth is a registry entry, not a new code path. Mistral doubles as the one provider here
+which is what lets one rotation loop and one `post()` serve every one of them. Adding
+another is a registry entry, not a new code path. Mistral (and now Cloudflare) double as providers
 whose key also reaches an embeddings endpoint (`POST /v1/embeddings`) — an optional
 `embeddings: {url, model}` on a `ProviderDef`, with its own smaller rotation loop
 (`Gateway.embed`) over just the keys that have it.
@@ -136,7 +139,7 @@ which key, and the token counts — visible at `/` and `/v1/usage`.
 |---|---|
 | `POST /v1/chat/completions` | **OpenAI-shaped.** An existing OpenRouter client moves here by changing one URL and one key. |
 | `POST /v1/json` | Salvages and validates server-side; returns a parsed object. |
-| `POST /v1/embeddings` | **OpenAI-shaped.** `{input: string \| string[], model?}` → `{data: [{embedding, index}]}`. Only reaches a key whose provider exposes an embeddings endpoint — see `ProviderDef.embeddings` in `src/providers.ts` (Mistral, currently the one provider here with one). `503 no_keys_configured` with none added. |
+| `POST /v1/embeddings` | **OpenAI-shaped.** `{input: string \| string[], model?}` → `{data: [{embedding, index}]}`. Only reaches a key whose provider exposes an embeddings endpoint — see `ProviderDef.embeddings` in `src/providers.ts` (Mistral and Cloudflare). `503 no_keys_configured` with none added. |
 | `GET /v1/keys` · `POST` · `DELETE /v1/keys/{id}` | The rotation queue. `POST` takes a `provider` field (see `GET /v1/providers`), defaulting to `openrouter`. Each key reports whether it is currently benched or paused, and why. Admin token. Masked values only. |
 | `POST /v1/keys/{id}/test` | Asks the provider about that one key, outside the rotation. Admin token. |
 | `POST /v1/keys/{id}/unbench` | Manually clears a key's benched state — the same effect a successful call has, for after you've fixed whatever was wrong upstream. Admin token. |
@@ -173,7 +176,7 @@ default model. Providers rename and retire models often enough that this needed 
 fixable without a deploy — the console's "Default models" card sets a per-provider
 override straight in D1 (`GET`/`POST /v1/models`). `wrangler.toml`'s
 `DEFAULT_MODEL_GEMINI` / `DEFAULT_MODEL_GROQ` / `DEFAULT_MODEL_CEREBRAS` /
-`DEFAULT_MODEL_MISTRAL` (OpenRouter keeps plain `DEFAULT_MODEL`, as before) still work as
+`DEFAULT_MODEL_MISTRAL` / `DEFAULT_MODEL_NVIDIA` / `DEFAULT_MODEL_CLOUDFLARE` (OpenRouter keeps plain `DEFAULT_MODEL`, as before) still work as
 a lower-priority fallback, mainly for a fresh deployment before anyone has opened the
 console.
 

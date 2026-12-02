@@ -14,6 +14,8 @@ export interface Env {
   DEFAULT_MODEL_GROQ?: string;
   DEFAULT_MODEL_CEREBRAS?: string;
   DEFAULT_MODEL_MISTRAL?: string;
+  DEFAULT_MODEL_NVIDIA?: string;
+  DEFAULT_MODEL_CLOUDFLARE?: string;
   /** Override every provider's endpoint. Exists so tests can point at a stub. */
   UPSTREAM_URL?: string;
 }

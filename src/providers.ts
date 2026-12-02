@@ -24,6 +24,13 @@ export interface ProviderDef {
    * rotates across just the keys whose provider sets this.
    */
   embeddings?: { url: string; model: string };
+  /**
+   * Present only for a provider whose endpoint depends on the key itself —
+   * Cloudflare puts the account ID in the URL path, so its stored "key" is
+   * `ACCOUNT_ID:API_TOKEN`. Returns the bearer token to send and the values
+   * substituted into `{placeholders}` in `upstreamUrl` / `embeddings.url`.
+   */
+  splitKey?: (key: string) => { token: string; vars: Record<string, string> };
 }
 
 export const DEFAULT_PROVIDER = "openrouter";
@@ -87,7 +94,51 @@ export const PROVIDERS: Record<string, ProviderDef> = {
     // see the field's own comment on ProviderDef.
     embeddings: { url: "https://api.mistral.ai/v1/embeddings", model: "mistral-embed" },
   },
+  nvidia: {
+    id: "nvidia",
+    label: "NVIDIA NIM",
+    // build.nvidia.com's hosted catalog. Free for development, capped at
+    // roughly 40 requests a minute per account (no daily cap). The catalog
+    // churns, so check it before changing the default — unauthenticated:
+    // curl https://integrate.api.nvidia.com/v1/models
+    upstreamUrl: "https://integrate.api.nvidia.com/v1/chat/completions",
+    defaultModel: "nvidia/nemotron-3.5-lightning-30b-a3b",
+    keyShape: /^nvapi-[A-Za-z0-9_-]{40,}$/,
+    keyHint: "nvapi-…",
+  },
+  cloudflare: {
+    id: "cloudflare",
+    label: "Cloudflare Workers AI",
+    // Workers AI's OpenAI-compatible endpoint. Free allowance: 10,000 Neurons
+    // a day, reset 00:00 UTC (gpt-oss-120b is ~68k Neurons per M output
+    // tokens, so roughly 140k output tokens a day). On a Workers Paid
+    // account usage past that is billed, not refused — use a token from a
+    // free-plan account if it must stay free.
+    upstreamUrl: "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions",
+    defaultModel: "@cf/openai/gpt-oss-120b",
+    // Account ID (32 hex) + ":" + an API token with Workers AI permission.
+    keyShape: /^[0-9a-f]{32}:[A-Za-z0-9_-]{30,}$/,
+    keyHint: "ACCOUNT_ID:API_TOKEN",
+    embeddings: {
+      url: "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/embeddings",
+      model: "@cf/baai/bge-m3",
+    },
+    splitKey: (key) => {
+      const i = key.indexOf(":");
+      return { token: key.slice(i + 1), vars: { account_id: key.slice(0, i) } };
+    },
+  },
 };
+
+/** The bearer token for a stored key, and an upstream URL with its placeholders filled. */
+export function resolveKey(providerId: string, key: string): { token: string; fill: (url: string) => string } {
+  const split = providerOf(providerId).splitKey?.(key);
+  if (!split) return { token: key, fill: (url) => url };
+  return {
+    token: split.token,
+    fill: (url) => url.replace(/\{(\w+)\}/g, (m, name: string) => split.vars[name] ?? m),
+  };
+}
 
 export function providerIds(): string[] {
   return Object.keys(PROVIDERS);

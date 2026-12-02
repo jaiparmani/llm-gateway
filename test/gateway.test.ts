@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { Gateway } from "../src/gateway.ts";
+import { PROVIDERS, resolveKey } from "../src/providers.ts";
 import { handle } from "../src/router.ts";
 import { extractJson } from "../src/salvage.ts";
 import { BENCH_THRESHOLD, mask, Store } from "../src/store.ts";
@@ -452,7 +453,7 @@ async function req2(method: string, path: string, body?: unknown, token = "admin
 
 const list = await req2("GET", "/v1/providers", undefined, "");
 check("the provider list is public and includes the new ones",
-  list.status === 200 && ["openrouter", "gemini", "groq", "cerebras", "mistral"].every(
+  list.status === 200 && ["openrouter", "gemini", "groq", "cerebras", "mistral", "nvidia", "cloudflare"].every(
     (id) => list.body.providers.some((p: any) => p.id === id)),
   list.body);
 
@@ -1312,6 +1313,32 @@ check("nextResetAt is the soonest reset, in the future",
   Date.parse(availNone.body.nextResetAt) <= Date.now() + 31 * 60_000, availNone.body);
 check("the provider breakdown agrees", availNone.body.providers[0].available === false && availNone.body.providers[0].rateLimited === 2, availNone.body.providers);
 check("/v1/quota is the same view", (await reqA("GET", "/v1/quota", undefined, clientA)).body.available === false);
+
+console.log("\n── key-dependent endpoints (Cloudflare) ──");
+{
+  const account = "0123456789abcdef0123456789abcdef";
+  const token = "cfToken_" + "x".repeat(32);
+  const cf = PROVIDERS.cloudflare!;
+  check("a Cloudflare key is ACCOUNT_ID:API_TOKEN", cf.keyShape.test(`${account}:${token}`) && !cf.keyShape.test(token));
+  const r = resolveKey("cloudflare", `${account}:${token}`);
+  check("only the token half is sent as the bearer", r.token === token, r.token);
+  check("the account ID fills the chat URL",
+    r.fill(cf.upstreamUrl) === `https://api.cloudflare.com/client/v4/accounts/${account}/ai/v1/chat/completions`, r.fill(cf.upstreamUrl));
+  check("the account ID fills the embeddings URL", r.fill(cf.embeddings!.url).includes(`/accounts/${account}/ai/v1/embeddings`));
+  const plain = resolveKey("nvidia", "nvapi-" + "a".repeat(60));
+  check("other providers send the whole key, URL untouched",
+    plain.token === "nvapi-" + "a".repeat(60) && plain.fill(PROVIDERS.nvidia!.upstreamUrl) === PROVIDERS.nvidia!.upstreamUrl);
+
+  // End to end through the stub: the stored key is account:token, the wire carries only the token.
+  const storeCf = new Store(makeD1(schema));
+  const gwCf = new Gateway(storeCf, { defaultModel: "stub/default", upstreamUrl, timeoutMs: 5000 });
+  await storeCf.addKey(`${account}:${token}`, "cf", "cloudflare");
+  seen.length = 0;
+  script = [{ status: 200, body: { choices: [{ message: { content: "hi" } }], usage: { prompt_tokens: 1, completion_tokens: 1 }, model: "@cf/openai/gpt-oss-120b" } }];
+  await gwCf.chat([{ role: "user", content: "x" }]).catch((e) => e);
+  check("a Cloudflare call sends Bearer <token>, not the account ID",
+    seen.length === 1 && seen[0]!.auth === `Bearer ${token}` && seen[0]!.body.model === "@cf/openai/gpt-oss-120b", seen);
+}
 
 stub.close();
 console.log(failures ? `\n${failures} failing` : "\nall passing");

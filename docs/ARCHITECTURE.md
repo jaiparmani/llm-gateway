@@ -51,7 +51,7 @@ D1-backed persistence. All writes are SQL (no read-modify-write races). Key oper
 - `hashToken()` / `newToken()`: SHA-256 hashed client tokens
 
 ### Provider Registry — `src/providers.ts` (103 lines)
-Static definitions: upstream URL, default model, key shape regex, key hint, optional embeddings endpoint. Currently 5 providers. Adding a provider = adding one object to `PROVIDERS`.
+Static definitions: upstream URL, default model, key shape regex, key hint, optional embeddings endpoint. Currently 7 providers. Adding a provider = adding one object to `PROVIDERS`.
 
 ### Domain Logic
 - **`src/insights.ts`** (104 lines): LLM-powered self-analysis. Builds prompts grounding the model in observed data only.

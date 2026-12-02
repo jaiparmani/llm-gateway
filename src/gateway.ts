@@ -1,5 +1,5 @@
 import { extractJson, SalvageError } from "./salvage.ts";
-import { isKnownProvider, providerIds, providerOf } from "./providers.ts";
+import { isKnownProvider, providerIds, providerOf, resolveKey } from "./providers.ts";
 import { Store, type ApiKeyRow } from "./store.ts";
 
 /**
@@ -171,15 +171,15 @@ export class Gateway {
   /** The provider headers for one key. The only place a key is written out. */
   private headers(key: ApiKeyRow): Record<string, string> {
     return {
-      Authorization: `Bearer ${key.key}`,
+      Authorization: `Bearer ${resolveKey(key.provider, key.key).token}`,
       "Content-Type": "application/json",
       ...(this.config.referer ? { "HTTP-Referer": this.config.referer } : {}),
       ...(this.config.title ? { "X-Title": this.config.title } : {}),
     };
   }
 
-  private urlFor(providerId: string): string {
-    return this.config.upstreamUrl ?? providerOf(providerId).upstreamUrl;
+  private urlFor(key: ApiKeyRow): string {
+    return this.config.upstreamUrl ?? resolveKey(key.provider, key.key).fill(providerOf(key.provider).upstreamUrl);
   }
 
   /**
@@ -217,7 +217,7 @@ export class Gateway {
 
     let response: Response;
     try {
-      response = await fetch(this.urlFor(key.provider), {
+      response = await fetch(this.urlFor(key), {
         method: "POST",
         headers: this.headers(key),
         body: JSON.stringify(body),
@@ -488,7 +488,7 @@ export class Gateway {
 
       let response: Response;
       try {
-        response = await fetch(this.urlFor(key.provider), {
+        response = await fetch(this.urlFor(key), {
           method: "POST",
           headers: this.headers(key),
           body: JSON.stringify(body),
@@ -551,7 +551,7 @@ export class Gateway {
       // the next key exactly like any other hard failure would.
       throw attributed(new GatewayError(`${providerOf(key.provider).label} has no embeddings endpoint.`), key);
     }
-    const url = this.config.embeddingsUrl ?? endpoint.url;
+    const url = this.config.embeddingsUrl ?? resolveKey(key.provider, key.key).fill(endpoint.url);
 
     let response: Response;
     try {
@@ -721,7 +721,7 @@ export class Gateway {
 
     let response: Response;
     try {
-      response = await fetch(this.urlFor(key.provider), {
+      response = await fetch(this.urlFor(key), {
         method: "POST",
         headers: this.headers(key),
         body: JSON.stringify({
@@ -969,7 +969,8 @@ export class Gateway {
  * free to echo the credential it just refused.
  */
 function redact(text: string, key: ApiKeyRow): string {
-  return text.split(key.key).join(key.masked);
+  const token = resolveKey(key.provider, key.key).token;
+  return text.split(key.key).join(key.masked).split(token).join(key.masked);
 }
 
 /** Tags a thrown error with which key it happened on, for the usage ledger. */
