@@ -722,10 +722,38 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
     if (e instanceof SyntaxError) {
       return json({ error: { code: "bad_json", message: e.message } }, 400);
     }
+    const quota = quotaExhaustedResponse(e);
+    if (quota) return quota;
     // Never leak raw Error.message — it can contain stack traces, file paths,
     // or (via a provider error class that was not caught above) a key.
     return json({ error: { code: "internal", message: "An unexpected error occurred." } }, 500);
   }
+}
+
+/**
+ * D1's free plan stops serving reads (or writes) for the rest of the UTC day
+ * once the account's daily row allowance is spent. Every route needs D1, so
+ * the whole gateway is down until midnight UTC — say exactly that, instead
+ * of a generic 500 that looks like a bug or a bad token. Null for any other
+ * error. Matches on D1's own wording; the raw message is never echoed.
+ */
+export function quotaExhaustedResponse(e: unknown): Response | null {
+  const message = e instanceof Error ? `${e.message} ${String((e as { cause?: unknown }).cause ?? "")}` : String(e);
+  if (!/exceeded D1's free tier daily|daily row (read|write) limit/i.test(message)) return null;
+  const reset = new Date();
+  reset.setUTCHours(24, 0, 0, 0);
+  const retryAfter = Math.max(60, Math.ceil((reset.getTime() - Date.now()) / 1000));
+  return new Response(
+    JSON.stringify({
+      error: {
+        code: "database_quota_exhausted",
+        message:
+          `The gateway's database (Cloudflare D1) has used up its free daily quota, so nothing can be read or written until it resets at 00:00 UTC (${reset.toISOString()}). Upgrading the Cloudflare account to Workers Paid lifts the limit immediately.`,
+        reset_at: reset.toISOString(),
+      },
+    }, null, 2),
+    { status: 503, headers: { "content-type": "application/json; charset=utf-8", ...CORS, "retry-after": String(retryAfter) } },
+  );
 }
 
 async function record(deps: RouterDeps, client: string, entry: {

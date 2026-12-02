@@ -1,6 +1,6 @@
 import { Gateway } from "./gateway.ts";
 import { providerIds } from "./providers.ts";
-import { handle } from "./router.ts";
+import { handle, quotaExhaustedResponse } from "./router.ts";
 import { Store } from "./store.ts";
 
 export interface Env {
@@ -45,6 +45,14 @@ export default {
       title: "llm-gateway",
     });
 
-    return handle(request, { store, gateway, adminToken: env.ADMIN_TOKEN ?? "", waitUntil: ctx.waitUntil.bind(ctx) });
+    try {
+      return await handle(request, { store, gateway, adminToken: env.ADMIN_TOKEN ?? "", waitUntil: ctx.waitUntil.bind(ctx) });
+    } catch (e) {
+      // A few public routes (health, availability) read D1 outside the
+      // router's own catch — make a spent D1 quota readable there too.
+      const quota = quotaExhaustedResponse(e);
+      if (quota) return quota;
+      throw e;
+    }
   },
 };

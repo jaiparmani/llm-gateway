@@ -1443,6 +1443,25 @@ console.log("\n── transient failures, dead keys, attempt caps, honest errors
   check("pruneUsage keeps recent rows", (await a.pruneUsage(30)) === 0 && (await a.summary(24)).calls === 1);
 }
 
+console.log("\n── a spent D1 quota is reported as such, not as a generic 500 ──");
+{
+  const quotaError = new Error("D1_ERROR: Your account has exceeded D1's free tier daily row read limit. Upgrade to a paid plan or wait until tomorrow (midnight UTC) to continue.");
+  const dead = { prepare: () => { throw quotaError; }, batch: async () => { throw quotaError; } } as unknown as D1Database;
+  const deadStore = new Store(dead);
+  const deadDeps = withWaitUntil({ store: deadStore, gateway: new Gateway(deadStore, { defaultModel: "stub/default", upstreamUrl }), adminToken: "admin-t0ken" });
+  const r = await reqFor(deadDeps)("GET", "/v1/keys");
+  check("an admin call during a spent D1 quota is a 503 naming the quota and the reset",
+    r.status === 503 && r.body.error.code === "database_quota_exhausted" && r.body.error.message.includes("00:00 UTC")
+    && typeof r.body.error.reset_at === "string", r.raw.slice(0, 300));
+  const brokenStore = new Store({ prepare: () => { throw new Error("something else"); } } as unknown as D1Database);
+  const other = await reqFor(withWaitUntil({
+    store: brokenStore,
+    gateway: new Gateway(brokenStore, { defaultModel: "stub/default", upstreamUrl }), adminToken: "admin-t0ken",
+  }))("GET", "/v1/keys");
+  check("any other database error is still the generic, non-leaking 500",
+    other.status === 500 && other.body.error.code === "internal", other.raw);
+}
+
 stub.close();
 console.log(failures ? `\n${failures} failing` : "\nall passing");
 process.exit(failures ? 1 : 0);
