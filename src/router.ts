@@ -455,7 +455,7 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
 
     if (path === "/v1/usage" && method === "GET") {
       return json({
-        summary: await deps.store.summary(),
+        summary: await deps.store.summary(hoursParam(url) ?? undefined),
         recent: await deps.store.usage(Number(url.searchParams.get("limit") ?? 50) || 50),
       });
     }
@@ -469,7 +469,7 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
     // Retry economics — raw counts; see Store.retryStats for the honest
     // "without retries vs. with retries" reasoning.
     if (path === "/v1/reliability" && method === "GET") {
-      return json(await deps.store.retryStats());
+      return json(await deps.store.retryStats(hoursParam(url) ?? undefined));
     }
 
     // The gateway reasoning about its own ledger — on demand only, so it
@@ -747,6 +747,17 @@ async function record(deps: RouterDeps, client: string, entry: {
   } catch {
     // Accounting must never be the reason an answer does not reach the caller.
   }
+  // Roughly one call in 200 also trims the ledger to its retention window
+  // (Store.pruneUsage), so analytics never again scan months of history.
+  if (Math.random() < 1 / 200) {
+    try { await deps.store.pruneUsage(); } catch { /* best effort */ }
+  }
+}
+
+/** `?hours=N` for the analytics endpoints, clamped to [1, 90 days]; null when absent or invalid. */
+function hoursParam(url: URL): number | null {
+  const n = Number(url.searchParams.get("hours"));
+  return Number.isFinite(n) && n > 0 ? Math.min(n, 24 * 90) : null;
 }
 
 /** Shared error-recording path for every GatewayError caught in an inference endpoint. */

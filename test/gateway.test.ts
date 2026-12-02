@@ -73,12 +73,19 @@ const rateLimitedUntil = (msFromNow: number, viaHeader = true) =>
   viaHeader
     ? { status: 429, body: { error: { message: "rate limited" } }, headers: { "retry-after": String(Math.ceil(msFromNow / 1000)) } }
     : { status: 429, body: { error: { metadata: { headers: { "X-RateLimit-Reset": String(Date.now() + msFromNow) } } } } };
-// A hard failure — not a 429, not an empty completion — the kind that now
-// rotates to the next key and counts toward benching one.
+// A hard failure — not a 429, not an empty completion, not a transient 5xx —
+// the kind that rotates to the next key and counts toward benching one. A
+// 404 (say, a retired model id) is the canonical case.
 const serverError = () => ({
-  status: 500,
-  body: { error: { message: "internal error at __KEY__" } },
+  status: 404,
+  body: { error: { message: "model not found at __KEY__" } },
 });
+// A transient provider failure: rotates, but only cools the key down.
+const overloaded = () => ({
+  status: 503,
+  body: { error: { message: "This model is currently experiencing high demand." } },
+});
+const invalidKey = () => ({ status: 401, body: { error: { message: "Invalid API key" } } });
 /**
  * A scripted SSE reply: one chunk per content piece, then a trailing
  * usage-only chunk (the OpenAI-compatible shape `stream_options.include_usage`
@@ -1356,6 +1363,84 @@ console.log("\n── key-dependent endpoints (Cloudflare) ──");
   await gwCf.chat([{ role: "user", content: "x" }]).catch((e) => e);
   check("a Cloudflare call sends Bearer <token>, not the account ID",
     seen.length === 1 && seen[0]!.auth === `Bearer ${token}` && seen[0]!.body.model === "@cf/openai/gpt-oss-120b", seen);
+}
+
+console.log("\n── transient failures, dead keys, attempt caps, honest errors ──");
+{
+  const mk = async (keys: string[], cfg: Partial<ConstructorParameters<typeof Gateway>[1]> = {}) => {
+    const st = new Store(makeD1(schema));
+    const gw = new Gateway(st, { defaultModel: "stub/default", upstreamUrl, timeoutMs: 5000, ...cfg });
+    for (const k of keys) await st.addKey(keyOf(k));
+    return { st, gw };
+  };
+  const hi = [{ role: "user" as const, content: "hi" }];
+
+  // A 503 "high demand" must never bench a key, no matter how many in a row.
+  // A sole key that keeps 503ing — every round after the first is reached
+  // through the all-keys fallback, since the key is cooling down.
+  const solo = await mk(["s"]);
+  let lastCode = "";
+  for (let i = 0; i < BENCH_THRESHOLD + 2; i++) {
+    script = [overloaded()];
+    lastCode = (await solo.gw.chat(hi).catch((e) => e)).code;
+  }
+  const sRow = (await solo.st.keys())[0]!;
+  check("a 503 'high demand' never benches a key, however many in a row",
+    sRow.benched_at === null && sRow.consecutive_failures === 0 && lastCode === "upstream_unavailable", { sRow, lastCode });
+
+  const t = await mk(["t", "u"]);
+  script = [overloaded(), say("u again")];
+  await t.gw.chat(hi);
+  const tCooling = (await t.st.keys()).find((k) => k.key === keyOf("t"))!;
+  check("a 503 puts the key on a short cooldown instead",
+    tCooling.rate_limited_until !== null && Date.parse(tCooling.rate_limited_until) > Date.now() &&
+    Date.parse(tCooling.rate_limited_until) <= Date.now() + 61_000, tCooling.rate_limited_until);
+  seen.length = 0;
+  script = [say("straight to u")];
+  await t.gw.chat(hi);
+  check("a cooling-down key is skipped while another is healthy",
+    seen.length === 1 && seen[0]!.auth === `Bearer ${keyOf("u")}`, seen.map((s) => s.auth));
+
+  // Repeated 401s pause the key outright.
+  const d = await mk(["d"]);
+  for (let i = 0; i < 2; i++) {
+    script = [invalidKey()];
+    await d.gw.chat(hi).catch(() => {});
+  }
+  check("two 401s are not yet enough to pause a key", (await d.st.keys())[0]!.paused_at === null);
+  script = [invalidKey()];
+  const third = await d.gw.chat(hi).catch((e) => e);
+  const dRow = (await d.st.keys())[0]!;
+  check("three 401s in a row pause the key", dRow.paused_at !== null && third.code === "key_rejected", { dRow, code: third.code });
+  seen.length = 0;
+  const afterPause = await d.gw.chat(hi).catch((e) => e);
+  check("a paused dead key is never tried again, even by the all-keys fallback",
+    seen.length === 0 && afterPause.code === "no_keys_configured", { calls: seen.length, code: afterPause.code });
+
+  // Attempt cap: 10 keys, all 429 — only maxKeyAttempts are tried.
+  const c = await mk(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"], { maxKeyAttempts: 4 });
+  seen.length = 0;
+  script = Array.from({ length: 10 }, () => rateLimited());
+  const capped = await c.gw.chat(hi).catch((e) => e);
+  check("a request tries at most maxKeyAttempts keys", seen.length === 4 && capped.keysTried.length === 4,
+    { calls: seen.length });
+  script = [];
+
+  // Honest error: 1 rate limit + 2 overloads → the error is the overload, with a breakdown.
+  const h = await mk(["x", "y", "z"]);
+  script = [rateLimited(), overloaded(), overloaded()];
+  const mixed = await h.gw.chat(hi).catch((e) => e);
+  check("the final error is the most common failure, not just any rate limit",
+    mixed.code === "upstream_unavailable" && mixed.message.includes("Tried 3 keys: 2 provider unavailable, 1 rate limited"),
+    { code: mixed.code, message: mixed.message });
+
+  // Analytics are windowed; retention prunes old rows.
+  const a = new Store(makeD1(schema));
+  await a.record({ client: "c", model: null, keyMasked: null, keyId: null, provider: null, inputTokens: null, outputTokens: null, ok: true, error: null, keyAttempts: 1 });
+  const summary = await a.summary(24);
+  check("summary reports its window and counts recent rows", summary.windowHours === 24 && summary.calls === 1, summary);
+  check("reliability reports its window", (await a.retryStats(24)).windowHours === 24);
+  check("pruneUsage keeps recent rows", (await a.pruneUsage(30)) === 0 && (await a.summary(24)).calls === 1);
 }
 
 stub.close();

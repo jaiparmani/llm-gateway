@@ -131,6 +131,22 @@ function publicKey(row: ApiKeyRow): PublicKey {
  */
 export const BENCH_THRESHOLD = 5;
 
+/**
+ * Consecutive 401/403s after which a key is paused outright, not merely
+ * benched — see Gateway.onKeyFailure. A benched key is still tried when
+ * nothing else is healthy; a key the provider keeps refusing never will
+ * answer, and trying it just adds latency to every fallback.
+ */
+export const AUTH_PAUSE_THRESHOLD = 3;
+
+/** How long the usage ledger keeps rows — see Store.pruneUsage. */
+export const USAGE_RETENTION_DAYS = 30;
+
+/** Default window for the console's analytics (summary, reliability) — see Store.summary. */
+export const DEFAULT_ANALYTICS_HOURS = 24 * 7;
+
+const sinceHours = (hours: number) => new Date(Date.now() - hours * 3_600_000).toISOString();
+
 export class Store {
   constructor(private db: D1Database) {}
 
@@ -210,7 +226,10 @@ export class Store {
    * so `consecutive_failures + 1` is deliberate — it is what the column is
    * about to become, not what it already is.
    */
-  async recordFailure(id: number, reason: string): Promise<void> {
+  async recordFailure(id: number, reason: string, pauseAfter: number | null = null): Promise<void> {
+    const at = now();
+    // pauseAfter: when this failure is an auth rejection, that many in a row
+    // also pauses the key (see AUTH_PAUSE_THRESHOLD). -1 never matches.
     await this.db
       .prepare(
         `UPDATE api_keys
@@ -220,10 +239,14 @@ export class Store {
                 benched_at = CASE
                   WHEN consecutive_failures + 1 >= ? AND benched_at IS NULL THEN ?
                   ELSE benched_at
+                END,
+                paused_at = CASE
+                  WHEN ? > 0 AND consecutive_failures + 1 >= ? AND paused_at IS NULL THEN ?
+                  ELSE paused_at
                 END
           WHERE id = ?`,
       )
-      .bind(reason, BENCH_THRESHOLD, now(), id)
+      .bind(reason, BENCH_THRESHOLD, at, pauseAfter ?? -1, pauseAfter ?? -1, at, id)
       .run();
   }
 
@@ -423,6 +446,20 @@ export class Store {
     ]);
   }
 
+  /**
+   * Deletes ledger rows older than `days`. Keeps the table — and so every
+   * analytics query and D1's row-read bill — bounded. Walks only the rows
+   * it deletes, via the `usage_at` index. Called opportunistically from
+   * the router, off the response path.
+   */
+  async pruneUsage(days = USAGE_RETENTION_DAYS): Promise<number> {
+    const result = await this.db
+      .prepare("DELETE FROM usage WHERE at < ?")
+      .bind(sinceHours(days * 24))
+      .run();
+    return result.meta.changes ?? 0;
+  }
+
   async usage(limit = 50): Promise<Record<string, unknown>[]> {
     const { results } = await this.db
       .prepare("SELECT * FROM usage ORDER BY at DESC LIMIT ?")
@@ -437,7 +474,7 @@ export class Store {
     const { results } = await this.db
       .prepare(
         `SELECT key_id, provider, COUNT(*) AS calls
-           FROM usage WHERE at >= ? AND key_id IS NOT NULL GROUP BY key_id, provider`,
+           FROM usage INDEXED BY usage_at WHERE at >= ? AND key_id IS NOT NULL GROUP BY key_id, provider`,
       )
       .bind(since)
       .all<{ key_id: number; provider: string; calls: number }>();
@@ -450,17 +487,27 @@ export class Store {
     return { byKey, byProvider };
   }
 
-  async summary(): Promise<Record<string, unknown>> {
+  /**
+   * Totals and breakdowns over the trailing `hours` (default a week), not
+   * all time. Every query here is pinned to the `usage_at` index: left to
+   * itself SQLite answers `GROUP BY client` by walking the (client, at)
+   * index end to end — the whole table — and the console polling these
+   * every 30s is what blew through D1's free daily read quota.
+   */
+  async summary(hours = DEFAULT_ANALYTICS_HOURS): Promise<Record<string, unknown>> {
+    const since = sinceHours(hours);
     const totals = await this.db
       .prepare(
         `SELECT COUNT(*) AS calls, COALESCE(SUM(ok), 0) AS ok,
                 COALESCE(SUM(input_tokens), 0) AS input_tokens,
                 COALESCE(SUM(output_tokens), 0) AS output_tokens
-           FROM usage`,
+           FROM usage INDEXED BY usage_at WHERE at >= ?`,
       )
+      .bind(since)
       .first<Record<string, number>>();
     const { results: byClient } = await this.db
-      .prepare("SELECT client, COUNT(*) AS calls, COALESCE(SUM(ok), 0) AS ok FROM usage GROUP BY client ORDER BY calls DESC")
+      .prepare("SELECT client, COUNT(*) AS calls, COALESCE(SUM(ok), 0) AS ok FROM usage INDEXED BY usage_at WHERE at >= ? GROUP BY client ORDER BY calls DESC")
+      .bind(since)
       .all();
     // provider/key_id are null on a request that never reached a key (no
     // keys configured, every provider paused) — excluded here since there is
@@ -470,18 +517,21 @@ export class Store {
         `SELECT provider, COUNT(*) AS calls, COALESCE(SUM(ok), 0) AS ok,
                 COALESCE(SUM(input_tokens), 0) AS input_tokens,
                 COALESCE(SUM(output_tokens), 0) AS output_tokens
-           FROM usage WHERE provider IS NOT NULL GROUP BY provider ORDER BY calls DESC`,
+           FROM usage INDEXED BY usage_at WHERE at >= ? AND provider IS NOT NULL GROUP BY provider ORDER BY calls DESC`,
       )
+      .bind(since)
       .all();
     const { results: byKey } = await this.db
       .prepare(
         `SELECT key_id, key_masked, provider, COUNT(*) AS calls, COALESCE(SUM(ok), 0) AS ok,
                 COALESCE(SUM(input_tokens), 0) AS input_tokens,
                 COALESCE(SUM(output_tokens), 0) AS output_tokens
-           FROM usage WHERE key_id IS NOT NULL GROUP BY key_id ORDER BY calls DESC`,
+           FROM usage INDEXED BY usage_at WHERE at >= ? AND key_id IS NOT NULL GROUP BY key_id ORDER BY calls DESC`,
       )
+      .bind(since)
       .all();
     return {
+      windowHours: hours,
       ...(totals ?? { calls: 0, ok: 0, input_tokens: 0, output_tokens: 0 }),
       byClient: byClient ?? [],
       byProvider: byProvider ?? [],
@@ -526,7 +576,9 @@ export class Store {
     };
   }
 
-  async retryStats(): Promise<Record<string, unknown>> {
+  /** Retry economics over the trailing `hours` (default a week) — see `summary` for why it's windowed and index-pinned. */
+  async retryStats(hours = DEFAULT_ANALYTICS_HOURS): Promise<Record<string, unknown>> {
+    const since = sinceHours(hours);
     const totals = await this.db
       .prepare(
         `SELECT
@@ -538,8 +590,9 @@ export class Store {
             COALESCE(SUM(CASE WHEN key_attempts > 1 THEN 1 ELSE 0 END), 0) AS needed_retry,
             COALESCE(SUM(CASE WHEN key_attempts > 1 AND ok = 1 THEN 1 ELSE 0 END), 0) AS retry_rescued,
             COALESCE(AVG(key_attempts), 0) AS avg_key_attempts
-          FROM usage WHERE client NOT LIKE 'gateway:%'`,
+          FROM usage INDEXED BY usage_at WHERE at >= ? AND client NOT LIKE 'gateway:%'`,
       )
+      .bind(since)
       .first<Record<string, number>>();
     const { results: byProvider } = await this.db
       .prepare(
@@ -549,11 +602,13 @@ export class Store {
             COALESCE(SUM(CASE WHEN key_attempts = 1 AND ok = 1 THEN 1 ELSE 0 END), 0) AS first_attempt_ok,
             COALESCE(SUM(CASE WHEN key_attempts > 1 THEN 1 ELSE 0 END), 0) AS needed_retry,
             COALESCE(SUM(CASE WHEN key_attempts > 1 AND ok = 1 THEN 1 ELSE 0 END), 0) AS retry_rescued
-          FROM usage WHERE provider IS NOT NULL AND client NOT LIKE 'gateway:%'
+          FROM usage INDEXED BY usage_at WHERE at >= ? AND provider IS NOT NULL AND client NOT LIKE 'gateway:%'
           GROUP BY provider ORDER BY total DESC`,
       )
+      .bind(since)
       .all();
     return {
+      windowHours: hours,
       ...(totals ?? {
         total: 0, ok: 0, with_key_attempts: 0, ok_with_key_attempts: 0,
         first_attempt_ok: 0, needed_retry: 0, retry_rescued: 0, avg_key_attempts: 0,
@@ -677,7 +732,7 @@ export class Store {
                   (COALESCE(u.input_tokens, 0) * COALESCE(p.input_price_per_m, 0) +
                    COALESCE(u.output_tokens, 0) * COALESCE(p.output_price_per_m, 0)) / 1000000.0
                 ), 0) AS estimated_cost
-           FROM usage u
+           FROM usage AS u INDEXED BY usage_at
            LEFT JOIN model_pricing p ON u.provider = p.provider AND u.model = p.model
           WHERE u.at >= ?
           GROUP BY ${col}

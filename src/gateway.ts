@@ -1,6 +1,6 @@
 import { extractJson, SalvageError } from "./salvage.ts";
 import { isKnownProvider, providerIds, providerOf, resolveKey } from "./providers.ts";
-import { Store, type ApiKeyRow } from "./store.ts";
+import { AUTH_PAUSE_THRESHOLD, Store, type ApiKeyRow } from "./store.ts";
 
 /**
  * The gateway itself: rotation, retry, salvaging. The router is a thin adapter
@@ -70,6 +70,44 @@ export class BadModelOutput extends GatewayError {
 export class BadRequest extends GatewayError {
   override status = 400;
   override code = "bad_request";
+}
+
+/**
+ * The provider is up but can't serve right now — a 5xx ("model is
+ * experiencing high demand"), a 408, or the call timing out / not
+ * connecting at all. Says nothing about the key itself, so it never counts
+ * toward benching: the key just sits out a short cooldown
+ * (`TRANSIENT_COOLDOWN_MS`) the same way a 429 sits out its reset, and
+ * rejoins rotation on its own. Before this existed, one bad afternoon of
+ * Gemini 503s benched every Gemini key.
+ */
+export class UpstreamUnavailable extends GatewayError {
+  override status = 503;
+  override code = "upstream_unavailable";
+}
+
+/**
+ * The provider refused the key itself — a 401 or 403 (revoked, mistyped,
+ * or a credit cap spent for good). Counts toward benching like any hard
+ * failure, and `AUTH_PAUSE_THRESHOLD` of them in a row pauses the key
+ * outright so it stops being tried even when the all-keys fallback kicks in.
+ */
+export class KeyRejected extends GatewayError {
+  override code = "key_rejected";
+}
+
+/** How long a key sits out after an `UpstreamUnavailable`. */
+export const TRANSIENT_COOLDOWN_MS = 60_000;
+
+/** Default cap on how many keys one request may try before giving up. */
+export const DEFAULT_MAX_KEY_ATTEMPTS = 6;
+
+/** Maps a non-2xx, non-429 provider status to the failure class rotation acts on. */
+function upstreamFailure(status: number, message: string): GatewayError {
+  if (status === 400) return new BadRequest(message);
+  if (status === 401 || status === 403) return new KeyRejected(message);
+  if (status === 408 || status >= 500) return new UpstreamUnavailable(message);
+  return new GatewayError(message);
 }
 
 export interface Message {
@@ -163,6 +201,61 @@ export interface GatewayConfig {
    * hanging a reply.
    */
   maxRateLimitWaitMs?: number;
+  /**
+   * The most keys one request may try before giving up. Every attempt costs
+   * the caller latency and, on most providers, quota, so a request that is
+   * going to fail should fail after a handful of keys, not after walking the
+   * whole pool. Default `DEFAULT_MAX_KEY_ATTEMPTS`.
+   */
+  maxKeyAttempts?: number;
+}
+
+/** How a failed request is summarised to the caller — see `giveUp`. */
+const FAILURE_LABELS: Record<string, string> = {
+  rate_limited: "rate limited",
+  upstream_unavailable: "provider unavailable",
+  bad_model_output: "unusable reply",
+  key_rejected: "key rejected",
+  upstream_error: "failed",
+};
+/** Tie-break order when two failure classes are equally common: a 429 keeps its retry-after meaning for the caller. */
+const FAILURE_PRIORITY = ["rate_limited", "upstream_unavailable", "bad_model_output", "key_rejected", "upstream_error"];
+
+/**
+ * The error a request ends with once every key it tried has failed: the
+ * most common failure class among the attempts (not just "a 429 happened
+ * somewhere", which used to hide 401s and 503s behind a rate-limit
+ * message), with a one-line breakdown of the rest appended.
+ */
+export function giveUp(failures: GatewayError[], tried: string[], requestId: string, fallback: string): GatewayError {
+  let chosen: GatewayError;
+  if (failures.length === 0) {
+    chosen = new GatewayError(fallback);
+  } else {
+    const byCode = new Map<string, { n: number; last: GatewayError }>();
+    for (const f of failures) {
+      const entry = byCode.get(f.code) ?? { n: 0, last: f };
+      entry.n++;
+      entry.last = f;
+      byCode.set(f.code, entry);
+    }
+    const rank = (code: string) => {
+      const i = FAILURE_PRIORITY.indexOf(code);
+      return i === -1 ? FAILURE_PRIORITY.length : i;
+    };
+    const [, best] = [...byCode.entries()].sort(([a, x], [b, y]) => y.n - x.n || rank(a) - rank(b))[0]!;
+    chosen = best.last;
+    if (failures.length > 1) {
+      const breakdown = [...byCode.entries()]
+        .sort(([a, x], [b, y]) => y.n - x.n || rank(a) - rank(b))
+        .map(([code, { n }]) => `${n} ${FAILURE_LABELS[code] ?? code}`)
+        .join(", ");
+      chosen.message = `${chosen.message} (Tried ${failures.length} keys: ${breakdown}.)`;
+    }
+  }
+  chosen.keysTried = tried;
+  chosen.requestId = requestId;
+  return chosen;
 }
 
 export class Gateway {
@@ -221,10 +314,10 @@ export class Gateway {
         method: "POST",
         headers: this.headers(key),
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.config.timeoutMs ?? 45_000),
+        signal: AbortSignal.timeout(this.config.timeoutMs ?? 30_000),
       });
     } catch (e) {
-      throw attributed(new GatewayError(`Could not reach the upstream provider: ${redact((e as Error).message, key)}`), key);
+      throw attributed(new UpstreamUnavailable(`Could not reach the upstream provider: ${redact((e as Error).message, key)}`), key);
     }
 
     if (response.status === 429) {
@@ -236,7 +329,7 @@ export class Gateway {
     }
     if (!response.ok) {
       const message = `The provider returned ${response.status}: ${redact(await providerMessage(response), key)}`;
-      throw attributed(response.status === 400 ? new BadRequest(message) : new GatewayError(message), key);
+      throw attributed(upstreamFailure(response.status, message), key);
     }
 
     // Proactive rate-limit header capture — the main source of accurate
@@ -359,15 +452,59 @@ export class Gateway {
       );
     }
     const now = Date.now();
+    const cap = Math.max(1, this.config.maxKeyAttempts ?? DEFAULT_MAX_KEY_ATTEMPTS);
     const healthy = usable.filter((k) => !k.benched_at && (!k.rate_limited_until || Date.parse(k.rate_limited_until) <= now));
-    if (healthy.length === 0) return usable;
+    if (healthy.length === 0) {
+      // Nothing is known-good, so try whatever is likeliest to have come
+      // back first: keys with no known reset (benched ones, which may have
+      // recovered) and the nearest resets ahead of keys spent until
+      // tomorrow. Stable sort, so queue order breaks ties.
+      const availableAt = (k: ApiKeyRow) => (k.rate_limited_until ? Date.parse(k.rate_limited_until) : 0);
+      return [...usable].sort((a, b) => availableAt(a) - availableAt(b)).slice(0, cap);
+    }
     const benched = usable.filter((k) => k.benched_at !== null);
-    if (benched.length === 0) return healthy;
+    if (benched.length === 0) return healthy.slice(0, cap);
     const cooldownMs = 5 * 60_000;
     const probeCandidate = benched
       .filter((k) => now - Date.parse(k.benched_at!) >= cooldownMs)
       .sort((a, b) => Date.parse(a.benched_at!) - Date.parse(b.benched_at!))[0];
-    return probeCandidate ? [...healthy, probeCandidate] : healthy;
+    return probeCandidate ? [...healthy.slice(0, cap - 1), probeCandidate] : healthy.slice(0, cap);
+  }
+
+  /**
+   * What one failed attempt does to the key it was made on — shared by
+   * `chat()`, `chatStream()` and `embed()` so the rule lives in one place.
+   * Returns normally when rotation should move on to the next key; throws
+   * when the request should end now (a 400, or something that is not a
+   * provider failure at all).
+   *
+   * - 429: the key sits out until its reset. Never counts toward benching.
+   * - 5xx / timeout (`UpstreamUnavailable`): the key sits out a short
+   *   cooldown. Never counts toward benching — it says nothing about the key.
+   * - empty reply (`BadModelOutput`): just rotate; the next key is the
+   *   cheapest route to a different model.
+   * - 401/403 (`KeyRejected`) and anything else: a real failure. Counts
+   *   toward benching, and repeated auth rejections pause the key outright.
+   */
+  private async onKeyFailure(key: ApiKeyRow, e: unknown, failures: GatewayError[], tried: string[], requestId: string): Promise<void> {
+    if (e instanceof BadRequest) {
+      e.keysTried = tried;
+      e.requestId = requestId;
+      throw e;
+    }
+    if (!(e instanceof GatewayError)) throw e;
+    failures.push(e);
+    if (e instanceof RateLimited) {
+      await this.store.pushToBack(key.id, true, e.resetAt);
+      return;
+    }
+    if (e instanceof UpstreamUnavailable) {
+      await this.store.pushToBack(key.id, false, new Date(Date.now() + TRANSIENT_COOLDOWN_MS).toISOString());
+      return;
+    }
+    await this.store.pushToBack(key.id, false);
+    if (e instanceof BadModelOutput) return;
+    await this.store.recordFailure(key.id, e.message, e instanceof KeyRejected ? AUTH_PAUSE_THRESHOLD : null);
   }
 
   /**
@@ -401,9 +538,7 @@ export class Gateway {
     await this.waitForEarliestReset(keys);
     const overrides = await this.store.modelOverrides();
     const tried: string[] = [];
-    let lastRateLimit: RateLimited | null = null;
-    let lastUnusable: BadModelOutput | null = null;
-    let lastHardFailure: GatewayError | null = null;
+    const failures: GatewayError[] = [];
 
     for (const key of keys) {
       tried.push(key.masked);
@@ -417,35 +552,11 @@ export class Gateway {
         completion.latencyMs = Date.now() - startMs;
         return completion;
       } catch (e) {
-        if (e instanceof RateLimited) {
-          await this.store.pushToBack(key.id, true, e.resetAt);
-          lastRateLimit = e;
-          continue;
-        }
-        if (e instanceof BadModelOutput) {
-          await this.store.pushToBack(key.id, false);
-          lastUnusable = e;
-          continue;
-        }
-        if (e instanceof BadRequest) {
-          e.keysTried = tried;
-          e.requestId = requestId;
-          throw e;
-        }
-        if (e instanceof GatewayError) {
-          await this.store.pushToBack(key.id, false);
-          await this.store.recordFailure(key.id, e.message);
-          lastHardFailure = e;
-          continue;
-        }
-        throw e;
+        await this.onKeyFailure(key, e, failures, tried, requestId);
       }
     }
 
-    const giveUp = lastRateLimit ?? lastUnusable ?? lastHardFailure ?? new GatewayError("Every configured key was rejected.");
-    giveUp.keysTried = tried;
-    giveUp.requestId = requestId;
-    throw giveUp;
+    throw giveUp(failures, tried, requestId, "Every configured key was rejected.");
   }
 
   /**
@@ -471,8 +582,7 @@ export class Gateway {
     await this.waitForEarliestReset(keys);
     const overrides = await this.store.modelOverrides();
     const tried: string[] = [];
-    let lastRateLimit: RateLimited | null = null;
-    let lastHardFailure: GatewayError | null = null;
+    const failures: GatewayError[] = [];
 
     for (const key of keys) {
       tried.push(key.masked);
@@ -486,61 +596,46 @@ export class Gateway {
       if (opts.jsonObject) body.response_format = { type: "json_object" };
       if (opts.maxTokens) body.max_tokens = opts.maxTokens;
 
-      let response: Response;
       try {
-        response = await fetch(this.urlFor(key), {
-          method: "POST",
-          headers: this.headers(key),
-          body: JSON.stringify(body),
-          signal: AbortSignal.timeout(this.config.timeoutMs ?? 45_000),
-        });
-      } catch (e) {
-        const err = attributed(new GatewayError(`Could not reach the upstream provider: ${redact((e as Error).message, key)}`), key);
-        await this.store.pushToBack(key.id, false);
-        await this.store.recordFailure(key.id, err.message);
-        lastHardFailure = err;
-        continue;
-      }
-
-      if (response.status === 429) {
-        const { message, resetAt } = await rateLimitDetails(response);
-        const rlSnapshot = parseRateLimitHeaders(response);
-        await this.store.updateRateLimitSnapshot(key.id, rlSnapshot);
-        await this.store.pushToBack(key.id, true, resetAt);
-        lastRateLimit = attributed(new RateLimited(message, resetAt), key);
-        continue;
-      }
-      if (!response.ok || !response.body) {
-        const message = response.ok
-          ? "The provider accepted the request but sent no stream body."
-          : `The provider returned ${response.status}: ${redact(await providerMessage(response), key)}`;
-        if (response.status === 400) {
-          const badRequest = attributed(new BadRequest(message), key);
-          badRequest.keysTried = tried;
-          badRequest.requestId = requestId;
-          throw badRequest;
+        let response: Response;
+        try {
+          response = await fetch(this.urlFor(key), {
+            method: "POST",
+            headers: this.headers(key),
+            body: JSON.stringify(body),
+            signal: AbortSignal.timeout(this.config.timeoutMs ?? 30_000),
+          });
+        } catch (e) {
+          throw attributed(new UpstreamUnavailable(`Could not reach the upstream provider: ${redact((e as Error).message, key)}`), key);
         }
-        const err = attributed(new GatewayError(message), key);
+
+        if (response.status === 429) {
+          const { message, resetAt } = await rateLimitDetails(response);
+          const rlSnapshot = parseRateLimitHeaders(response);
+          await this.store.updateRateLimitSnapshot(key.id, rlSnapshot);
+          throw attributed(new RateLimited(message, resetAt), key);
+        }
+        if (!response.ok || !response.body) {
+          const message = response.ok
+            ? "The provider accepted the request but sent no stream body."
+            : `The provider returned ${response.status}: ${redact(await providerMessage(response), key)}`;
+          throw attributed(response.ok ? new GatewayError(message) : upstreamFailure(response.status, message), key);
+        }
+
+        // Proactive rate-limit snapshot from the streaming response headers.
+        const streamSnapshot = parseRateLimitHeaders(response);
+        await this.store.updateRateLimitSnapshot(key.id, streamSnapshot);
+
         await this.store.pushToBack(key.id, false);
-        await this.store.recordFailure(key.id, err.message);
-        lastHardFailure = err;
-        continue;
+        await this.store.clearFailures(key.id);
+        const { body: outBody, outcome } = streamCompletion(response.body, model, key.masked, tried);
+        return { body: outBody, keyId: key.id, keyMasked: key.masked, provider: key.provider, keysTried: tried, requestId, outcome };
+      } catch (e) {
+        await this.onKeyFailure(key, e, failures, tried, requestId);
       }
-
-      // Proactive rate-limit snapshot from the streaming response headers.
-      const streamSnapshot = parseRateLimitHeaders(response);
-      await this.store.updateRateLimitSnapshot(key.id, streamSnapshot);
-
-      await this.store.pushToBack(key.id, false);
-      await this.store.clearFailures(key.id);
-      const { body: outBody, outcome } = streamCompletion(response.body, model, key.masked, tried);
-      return { body: outBody, keyId: key.id, keyMasked: key.masked, provider: key.provider, keysTried: tried, requestId, outcome };
     }
 
-    const giveUp = lastRateLimit ?? lastHardFailure ?? new GatewayError("Every configured key was rejected.");
-    giveUp.keysTried = tried;
-    giveUp.requestId = requestId;
-    throw giveUp;
+    throw giveUp(failures, tried, requestId, "Every configured key was rejected.");
   }
 
   private async postEmbeddings(input: string[], key: ApiKeyRow, model: string): Promise<EmbeddingResult> {
@@ -559,10 +654,10 @@ export class Gateway {
         method: "POST",
         headers: this.headers(key),
         body: JSON.stringify({ model, input }),
-        signal: AbortSignal.timeout(this.config.timeoutMs ?? 45_000),
+        signal: AbortSignal.timeout(this.config.timeoutMs ?? 30_000),
       });
     } catch (e) {
-      throw attributed(new GatewayError(`Could not reach the upstream provider: ${redact((e as Error).message, key)}`), key);
+      throw attributed(new UpstreamUnavailable(`Could not reach the upstream provider: ${redact((e as Error).message, key)}`), key);
     }
 
     if (response.status === 429) {
@@ -573,7 +668,7 @@ export class Gateway {
     }
     if (!response.ok) {
       const message = `The provider returned ${response.status}: ${redact(await providerMessage(response), key)}`;
-      throw attributed(response.status === 400 ? new BadRequest(message) : new GatewayError(message), key);
+      throw attributed(upstreamFailure(response.status, message), key);
     }
 
     // Proactive rate-limit snapshot.
@@ -617,8 +712,7 @@ export class Gateway {
     const keys = await this.usableKeys((k) => Boolean(providerOf(k.provider).embeddings));
     await this.waitForEarliestReset(keys);
     const tried: string[] = [];
-    let lastRateLimit: RateLimited | null = null;
-    let lastHardFailure: GatewayError | null = null;
+    const failures: GatewayError[] = [];
 
     for (const key of keys) {
       tried.push(key.masked);
@@ -632,30 +726,11 @@ export class Gateway {
         result.latencyMs = Date.now() - startMs;
         return result;
       } catch (e) {
-        if (e instanceof RateLimited) {
-          await this.store.pushToBack(key.id, true, e.resetAt);
-          lastRateLimit = e;
-          continue;
-        }
-        if (e instanceof BadRequest) {
-          e.keysTried = tried;
-          e.requestId = requestId;
-          throw e;
-        }
-        if (e instanceof GatewayError) {
-          await this.store.pushToBack(key.id, false);
-          await this.store.recordFailure(key.id, e.message);
-          lastHardFailure = e;
-          continue;
-        }
-        throw e;
+        await this.onKeyFailure(key, e, failures, tried, requestId);
       }
     }
 
-    const giveUp = lastRateLimit ?? lastHardFailure ?? new GatewayError("Every embeddings-capable key was rejected.");
-    giveUp.keysTried = tried;
-    giveUp.requestId = requestId;
-    throw giveUp;
+    throw giveUp(failures, tried, requestId, "Every embeddings-capable key was rejected.");
   }
 
   /**
@@ -729,7 +804,7 @@ export class Gateway {
           messages: [{ role: "user", content: "ping" }],
           max_tokens: 1,
         }),
-        signal: AbortSignal.timeout(Math.min(this.config.timeoutMs ?? 45_000, 15_000)),
+        signal: AbortSignal.timeout(Math.min(this.config.timeoutMs ?? 30_000, 15_000)),
       });
     } catch (e) {
       return {

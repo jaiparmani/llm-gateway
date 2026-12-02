@@ -277,7 +277,7 @@
   function startAutoRefresh() {
     stopAutoRefresh();
     const chk = $("#autoToggle");
-    if (chk && chk.checked) autoTimer = setInterval(() => { if (currentPage === "console") refreshConsole(); }, 30_000);
+    if (chk && chk.checked) autoTimer = setInterval(() => { if (currentPage === "console" && !document.hidden) refreshConsole(); }, 60_000);
     countdownTimer = setInterval(tickCountdowns, 1000);
   }
   function tickCountdowns() {
@@ -302,7 +302,7 @@
         <span class="dim" id="autoLabel"></span>
         <button class="btn" id="conRefresh" style="font-size:10px;padding:3px 8px">Refresh</button>
         <label class="dim" style="display:flex;align-items:center;gap:4px;cursor:pointer">
-          <input type="checkbox" id="autoToggle" checked> Auto 30s
+          <input type="checkbox" id="autoToggle" checked> Auto 60s
         </label>
       </div>
       <div class="tl-bar" id="timelineBar">
@@ -381,7 +381,7 @@
       const costDays = Math.max(1, Math.ceil(h / 24));
       const [dash, keysData, latency, limits, reliability, usage, costP, costC] = await Promise.all([
         api("/v1/dashboard?hours=" + h), api("/v1/keys"), api("/v1/latency?hours=" + h), api("/v1/limits"),
-        api("/v1/reliability"), api("/v1/usage?limit=50"),
+        api("/v1/reliability?hours=" + h), api("/v1/usage?limit=50&hours=" + h),
         api("/v1/analytics/cost?group_by=provider&days=" + costDays), api("/v1/analytics/cost?group_by=client&days=" + costDays)
       ]);
       renderMetrics(dash, keysData, limits);
