@@ -314,7 +314,9 @@ export class Gateway {
         method: "POST",
         headers: this.headers(key),
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.config.timeoutMs ?? 30_000),
+        // Covers the body too: a free reasoning model writing a long answer
+        // routinely takes longer than 30s, and cutting it off wastes the call.
+        signal: AbortSignal.timeout(this.config.timeoutMs ?? 90_000),
       });
     } catch (e) {
       throw attributed(new UpstreamUnavailable(`Could not reach the upstream provider: ${redact((e as Error).message, key)}`), key);
@@ -338,11 +340,22 @@ export class Gateway {
     const snapshot = parseRateLimitHeaders(response);
     await this.store.updateRateLimitSnapshot(key.id, snapshot);
 
-    const payload = (await response.json()) as {
+    type Payload = {
       choices?: { message?: { content?: string; reasoning?: string }; finish_reason?: string | null }[];
       usage?: { prompt_tokens?: number; completion_tokens?: number };
       model?: string;
     };
+    let payload: Payload;
+    try {
+      // The timeout above is still running while the body streams in. A body
+      // cut off by it (or a malformed one) used to escape as a plain
+      // TimeoutError/SyntaxError, which is not a GatewayError: rotation
+      // rethrew it and the router answered a generic 500 instead of trying
+      // the next key.
+      payload = (await response.json()) as Payload;
+    } catch (e) {
+      throw attributed(new UpstreamUnavailable(`The provider's reply did not arrive whole: ${redact((e as Error).message, key)}`), key);
+    }
     const choice = payload.choices?.[0];
     const msg = choice?.message;
     const content = msg?.content || msg?.reasoning;
