@@ -224,7 +224,7 @@
     token = ""; localStorage.removeItem("gw.token");
     $("#gate").hidden = false;
     $$(".page").forEach((p) => (p.hidden = true));
-    stopAutoRefresh();
+    stopCountdowns();
   }
   async function tryUnlock(candidate) {
     token = (candidate || "").trim(); if (!token) return;
@@ -277,15 +277,10 @@
   };
   window.showPage = showPage;
 
-  // ── auto-refresh ──────────────────────────────────────────────────────
-  let autoTimer = null, countdownTimer = null;
-  function stopAutoRefresh() { clearInterval(autoTimer); autoTimer = null; clearInterval(countdownTimer); countdownTimer = null; }
-  function startAutoRefresh() {
-    stopAutoRefresh();
-    const chk = $("#autoToggle");
-    if (chk && chk.checked) autoTimer = setInterval(() => { if (currentPage === "console" && !document.hidden) refreshConsole(); }, 300_000);
-    countdownTimer = setInterval(tickCountdowns, 1000);
-  }
+  // ── countdown tickers (rate-limit resets) ────────────────────────────
+  let countdownTimer = null;
+  function startCountdowns() { clearInterval(countdownTimer); countdownTimer = setInterval(tickCountdowns, 1000); }
+  function stopCountdowns() { clearInterval(countdownTimer); countdownTimer = null; }
   function tickCountdowns() {
     const nowMs = Date.now();
     $$("[data-reset]").forEach((el) => {
@@ -307,9 +302,6 @@
       <div class="row" style="margin-bottom:16px;flex-wrap:wrap;gap:6px">
         <span class="dim" id="autoLabel"></span>
         <button class="btn" id="conRefresh" style="font-size:10px;padding:3px 8px">Refresh</button>
-        <label class="dim" style="display:flex;align-items:center;gap:4px;cursor:pointer">
-          <input type="checkbox" id="autoToggle"> Auto 5m
-        </label>
       </div>
       <div class="tl-bar" id="timelineBar">
         <button data-hours="4">4h</button>
@@ -368,14 +360,13 @@
         <div class="pagination" id="reqPagination"></div>
       </div>`;
     $("#conRefresh").onclick = () => refreshConsole();
-    $("#autoToggle").onchange = () => startAutoRefresh();
     $$("#timelineBar button").forEach((b) => (b.onclick = () => {
       timelineHours = Number(b.dataset.hours);
       $$("#timelineBar button").forEach((x) => x.removeAttribute("aria-current"));
       b.setAttribute("aria-current", "true");
       refreshConsole(); reqOffset = 0; loadRequests();
     }));
-    startAutoRefresh();
+    startCountdowns();
     await refreshConsole();
     reqOffset = 0;
     await loadRequests();
@@ -403,7 +394,7 @@
       renderUsageByClient(costC.data, usage.summary);
       renderCostByProvider(costP.data);
       bindKeySave();
-      const lbl = $("#autoLabel"); if (lbl) lbl.textContent = new Date().toLocaleTimeString();
+      const lbl = $("#autoLabel"); if (lbl) lbl.textContent = "Updated " + new Date().toLocaleTimeString();
     } catch (e) { const lbl = $("#autoLabel"); if (lbl && e.message !== "unauthorized") lbl.textContent = "err: " + e.message; }
   }
 

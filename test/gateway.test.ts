@@ -1090,6 +1090,8 @@ const fast = await reqF("POST", "/v1/chat/completions", { messages: [{ role: "us
 const elapsedFast = Date.now() - startFast;
 check("beyond the cap, the gateway does not wait — fails fast like before",
   fast.status === 429 && elapsedFast < 300, { elapsedFast, body: fast.body });
+check("beyond the cap, a known-limited pool is refused without any upstream call",
+  seen.length === 0 && Boolean(fast.body.error.reset_at), { calls: seen.length, body: fast.body });
 
 console.log("\n── retry analytics: key_attempts recorded, and the Reliability rollup ──");
 
@@ -1369,25 +1371,33 @@ console.log("\n── key-dependent endpoints (Cloudflare) ──");
 console.log("\n── transient failures, dead keys, attempt caps, honest errors ──");
 {
   const mk = async (keys: string[], cfg: Partial<ConstructorParameters<typeof Gateway>[1]> = {}) => {
-    const st = new Store(makeD1(schema));
+    const d1 = makeD1(schema);
+    const st = new Store(d1);
     const gw = new Gateway(st, { defaultModel: "stub/default", upstreamUrl, timeoutMs: 5000, ...cfg });
     for (const k of keys) await st.addKey(keyOf(k));
-    return { st, gw };
+    return { st, gw, d1 };
   };
   const hi = [{ role: "user" as const, content: "hi" }];
 
   // A 503 "high demand" must never bench a key, no matter how many in a row.
-  // A sole key that keeps 503ing — every round after the first is reached
-  // through the all-keys fallback, since the key is cooling down.
+  // A sole key that keeps 503ing. While it cools down, rotation fails fast
+  // without calling upstream, so each round lets the cooldown lapse first.
   const solo = await mk(["s"]);
   let lastCode = "";
   for (let i = 0; i < BENCH_THRESHOLD + 2; i++) {
+    await solo.d1.prepare("UPDATE api_keys SET rate_limited_until = NULL").run();
     script = [overloaded()];
     lastCode = (await solo.gw.chat(hi).catch((e) => e)).code;
   }
   const sRow = (await solo.st.keys())[0]!;
   check("a 503 'high demand' never benches a key, however many in a row",
     sRow.benched_at === null && sRow.consecutive_failures === 0 && lastCode === "upstream_unavailable", { sRow, lastCode });
+  seen.length = 0;
+  script = [overloaded()];
+  const cooling = await solo.gw.chat(hi).catch((e) => e);
+  check("while a sole key cools down after a 503, a call fails fast with its reset and no upstream call",
+    cooling.code === "rate_limited" && Boolean(cooling.resetAt) && seen.length === 0, { code: cooling.code, calls: seen.length });
+  script = [];
 
   const t = await mk(["t", "u"]);
   script = [overloaded(), say("u again")];

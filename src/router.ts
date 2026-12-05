@@ -838,10 +838,14 @@ async function recordGatewayError(
 }
 
 function jsonWithRequestId(data: unknown, status: number, requestId: string): Response {
-  return new Response(JSON.stringify(data, null, 2), {
-    status,
-    headers: { "content-type": "application/json; charset=utf-8", ...CORS, "x-request-id": requestId },
-  });
+  const headers: Record<string, string> = { "content-type": "application/json; charset=utf-8", ...CORS, "x-request-id": requestId };
+  // A 429 that knows its reset tells the caller when to come back, so a
+  // well-behaved client backs off instead of hammering a spent pool.
+  const resetAt = (data as { error?: { reset_at?: string | null } })?.error?.reset_at;
+  if (status === 429 && resetAt) {
+    headers["retry-after"] = String(Math.max(1, Math.ceil((Date.parse(resetAt) - Date.now()) / 1000)));
+  }
+  return new Response(JSON.stringify(data, null, 2), { status, headers });
 }
 
 /**

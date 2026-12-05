@@ -467,21 +467,35 @@ export class Gateway {
     const now = Date.now();
     const cap = Math.max(1, this.config.maxKeyAttempts ?? DEFAULT_MAX_KEY_ATTEMPTS);
     const healthy = usable.filter((k) => !k.benched_at && (!k.rate_limited_until || Date.parse(k.rate_limited_until) <= now));
-    if (healthy.length === 0) {
-      // Nothing is known-good, so try whatever is likeliest to have come
-      // back first: keys with no known reset (benched ones, which may have
-      // recovered) and the nearest resets ahead of keys spent until
-      // tomorrow. Stable sort, so queue order breaks ties.
-      const availableAt = (k: ApiKeyRow) => (k.rate_limited_until ? Date.parse(k.rate_limited_until) : 0);
-      return [...usable].sort((a, b) => availableAt(a) - availableAt(b)).slice(0, cap);
-    }
-    const benched = usable.filter((k) => k.benched_at !== null);
-    if (benched.length === 0) return healthy.slice(0, cap);
+    const benched = usable
+      .filter((k) => k.benched_at !== null)
+      .sort((a, b) => Date.parse(a.benched_at!) - Date.parse(b.benched_at!));
     const cooldownMs = 5 * 60_000;
-    const probeCandidate = benched
-      .filter((k) => now - Date.parse(k.benched_at!) >= cooldownMs)
-      .sort((a, b) => Date.parse(a.benched_at!) - Date.parse(b.benched_at!))[0];
-    return probeCandidate ? [...healthy.slice(0, cap - 1), probeCandidate] : healthy.slice(0, cap);
+    const probeCandidate = benched.find((k) => now - Date.parse(k.benched_at!) >= cooldownMs);
+    if (healthy.length > 0) return probeCandidate ? [...healthy.slice(0, cap - 1), probeCandidate] : healthy.slice(0, cap);
+
+    // Nothing healthy. Trying every key anyway turned one request into a
+    // dozen upstream calls that each burned quota or hit a dead key, so:
+    // fail fast, spending at most one attempt.
+    //  1. Keys whose known reset is inside the wait cap — waitForEarliestReset
+    //     holds off until then, so these are worth trying.
+    //  2. Else the oldest benched key past its cooldown, as a single probe.
+    //  3. Else, if any key is merely rate limited until later, a 429 now,
+    //     carrying the soonest reset — no upstream call at all.
+    //  4. Else every key is freshly benched: still try the oldest one, so the
+    //     queue never wedges shut (a success clears its bench).
+    const waitCap = this.config.maxRateLimitWaitMs ?? 3000;
+    const limited = usable
+      .filter((k) => !k.benched_at && k.rate_limited_until && Date.parse(k.rate_limited_until) > now)
+      .sort((a, b) => Date.parse(a.rate_limited_until!) - Date.parse(b.rate_limited_until!));
+    const soon = limited.filter((k) => Date.parse(k.rate_limited_until!) - now <= waitCap);
+    if (soon.length > 0) return soon.slice(0, cap);
+    if (probeCandidate) return [probeCandidate];
+    if (limited.length > 0) {
+      const resetAt = limited[0]!.rate_limited_until!;
+      throw new RateLimited(`Every key is rate limited or benched. The soonest key frees up at ${resetAt}.`, resetAt);
+    }
+    return benched.slice(0, 1);
   }
 
   /**

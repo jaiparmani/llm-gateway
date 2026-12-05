@@ -130,6 +130,14 @@ export const PROVIDERS: Record<string, ProviderDef> = {
       return { token: key.slice(i + 1), vars: { account_id: key.slice(0, i) } };
     },
   },
+  bazaarlink: {
+    id: "bazaarlink",
+    label: "BazaarLink",
+    upstreamUrl: "https://api.bazaarlink.ai/v1/chat/completions",
+    defaultModel: "qwen/qwen3.7-flash:free",
+    keyShape: /^sk-bl-[A-Za-z0-9_-]{32,}$/,
+    keyHint: "sk-bl-…",
+  },
 };
 
 /** The bearer token for a stored key, and an upstream URL with its placeholders filled. */
