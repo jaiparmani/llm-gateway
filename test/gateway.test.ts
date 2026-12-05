@@ -1500,6 +1500,56 @@ console.log("\n── analytics read the hourly rollup, not the per-call ledger 
   check("a repeat analytics request inside the cache window does no D1 reads", afterFirst > 0 && reads === afterFirst, { afterFirst, reads });
 }
 
+console.log("\n── headroom: requests served before a key is hit ──");
+
+const dbH = makeD1(schema);
+const storeH = new Store(dbH);
+const gatewayH = new Gateway(storeH, { defaultModel: "stub/default", upstreamUrl, timeoutMs: 5000 });
+const depsH = withWaitUntil({ store: storeH, gateway: gatewayH, adminToken: "admin-t0ken" });
+const reqH = reqFor(depsH);
+await reqH("POST", "/v1/keys", { keys: keyOf("h") });
+const clientH = (await reqH("POST", "/v1/clients", { name: "headroom" })).body.token as string;
+const callH = () => reqH("POST", "/v1/chat/completions", { messages: [{ role: "user", content: "hi" }] }, clientH);
+
+const hrEmpty = await reqH("GET", "/v1/headroom");
+check("headroom is admin-only", (await reqH("GET", "/v1/headroom", undefined, clientH)).status === 401);
+check("with no hits yet, there are no runs and no estimate", hrEmpty.status === 200 && hrEmpty.body.runs === null && hrEmpty.body.pool.now === null, hrEmpty.body);
+
+// Run 1: 3 served, then a 429 (reset in the past, so the key stays usable).
+script = [say("a"), say("b"), say("c"), rateLimited(), rateLimited(), say("d")];
+for (let i = 0; i < 3; i++) await callH();
+await callH(); // 429 → run of 3 recorded
+await callH(); // a second 429 in a row is the same episode: no run of 0
+await callH(); // served again
+// Run 2: then 1 more served, then a hard failure (and failures in a row stay one episode).
+script = [say("e"), serverError(), serverError()];
+await callH();
+await callH();
+await callH();
+// Run 3: 5 served, then a 429.
+script = [say("1"), say("2"), say("3"), say("4"), say("5"), rateLimited(), say("x"), say("y")];
+for (let i = 0; i < 6; i++) await callH();
+await callH(); await callH(); // two served since the last hit
+
+const hr = await reqH("GET", "/v1/headroom");
+const R = hr.body.runs;
+check("each hit episode records exactly one run", R && R.count === 3, hr.body);
+check("runs are min 2, median 3, max 5", R && R.min === 2 && R.median === 3 && R.max === 5 && R.mean === 3.3, R);
+check("runs split by kind", hr.body.byKind.rateLimited.count === 2 && hr.body.byKind.failure.count === 1, hr.body.byKind);
+const kH = hr.body.keys[0];
+check("the key knows what it has served since its last hit", kH.callsSinceHit === 2 && kH.basis === "key", kH);
+check("left now = expected run minus served since the hit", hr.body.pool.now.typical === 1 && hr.body.pool.now.low === 0 && hr.body.pool.now.high === 3, hr.body.pool);
+check("per cycle uses the full runs", hr.body.pool.perCycle.typical === 3 && hr.body.pool.perCycle.low === 2 && hr.body.pool.perCycle.high === 5, hr.body.pool);
+check("by provider carries the same distribution", hr.body.byProvider[0].runs.count === 3 && hr.body.byProvider[0].runs.median === 3, hr.body.byProvider);
+
+// A new key with no history borrows its provider's runs.
+await reqH("POST", "/v1/keys", { keys: keyOf("i") });
+const hr2 = await reqH("GET", "/v1/headroom");
+const kI = hr2.body.keys.find((k: any) => k.callsSinceHit === 0);
+check("a key with no runs of its own uses its provider's", kI && kI.basis === "provider" && kI.left.typical === 3, hr2.body.keys);
+check("the pool adds both keys up", hr2.body.pool.now.typical === 4 && hr2.body.pool.availableKeys === 2, hr2.body.pool);
+check("headroom never includes key values", !hr2.raw.includes(keyOf("h")), hr2.raw.slice(0, 200));
+
 stub.close();
 console.log(failures ? `\n${failures} failing` : "\nall passing");
 process.exit(failures ? 1 : 0);

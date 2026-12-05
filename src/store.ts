@@ -34,6 +34,8 @@ export interface ApiKeyRow {
   rate_limit_remaining: number | null;
   rate_limit_reset: string | null;
   rate_limit_observed_at: string | null;
+  /** Calls served since the last hit (429 or real failure); -1 while inside a hit episode. See migrations/0012. */
+  calls_since_hit: number;
 }
 
 /** What the API and UI are allowed to see. Never includes the key. */
@@ -65,6 +67,8 @@ export interface PublicKey {
   rateLimitReset: string | null;
   /** When the snapshot was last observed from response headers. */
   rateLimitObservedAt: string | null;
+  /** Calls served since this key was last hit (429 or real failure). 0 right after a hit. */
+  callsSinceHit: number;
 }
 
 export interface ClientRow {
@@ -119,6 +123,7 @@ function publicKey(row: ApiKeyRow): PublicKey {
     rateLimitRemaining: row.rate_limit_remaining,
     rateLimitReset: row.rate_limit_reset,
     rateLimitObservedAt: row.rate_limit_observed_at,
+    callsSinceHit: Math.max(row.calls_since_hit ?? 0, 0),
   };
 }
 
@@ -232,21 +237,49 @@ export class Store {
    * said nothing parseable) and is written unconditionally — including as
    * null on every non-429 call, which is what clears a stale value once a
    * key is used again at all, successful or not. See Gateway.usableKeys.
+   *
+   * `failed` marks a real failure (the caller follows up with recordFailure).
+   * A 429 or a failure is a "hit": the run of calls the key served since its
+   * last hit is written to key_hits — once per episode, so a key that keeps
+   * failing does not pile up runs of zero — and the counter restarts.
    */
-  async pushToBack(id: number, rateLimited: boolean, rateLimitedUntil: string | null = null): Promise<void> {
+  async pushToBack(id: number, rateLimited: boolean, rateLimitedUntil: string | null = null, failed = false): Promise<void> {
     const at = now();
-    await this.db
-      .prepare(
-        `UPDATE api_keys
-            SET position = (SELECT COALESCE(MAX(position), 0) + 1 FROM api_keys),
-                uses = uses + 1,
-                last_used_at = ?,
-                last_rate_limited_at = CASE WHEN ? = 1 THEN ? ELSE last_rate_limited_at END,
-                rate_limited_until = ?
-          WHERE id = ?`,
-      )
-      .bind(at, rateLimited ? 1 : 0, at, rateLimitedUntil, id)
-      .run();
+    const hit = rateLimited || failed ? 1 : 0;
+    await this.db.batch([
+      this.db
+        .prepare(
+          `INSERT INTO key_hits (key_id, provider, at, kind, run)
+           SELECT id, provider, ?, ?, calls_since_hit FROM api_keys
+            WHERE id = ? AND ? = 1 AND calls_since_hit >= 0`,
+        )
+        .bind(at, rateLimited ? "rate_limited" : "failure", id, hit),
+      this.db
+        .prepare(
+          `UPDATE api_keys
+              SET position = (SELECT COALESCE(MAX(position), 0) + 1 FROM api_keys),
+                  uses = uses + 1,
+                  last_used_at = ?,
+                  last_rate_limited_at = CASE WHEN ? = 1 THEN ? ELSE last_rate_limited_at END,
+                  rate_limited_until = ?,
+                  calls_since_hit = CASE WHEN ? = 1 THEN -1 ELSE MAX(calls_since_hit, 0) + 1 END
+            WHERE id = ?`,
+        )
+        .bind(at, rateLimited ? 1 : 0, at, rateLimitedUntil, hit, id),
+    ]);
+  }
+
+  /**
+   * Finished runs in the trailing `hours` window: how many calls a key served
+   * before it was hit. Measured, never a guessed quota — see Gateway.headroomView.
+   */
+  async headroomRuns(hours: number): Promise<{ keyId: number; provider: string; at: string; kind: string; run: number }[]> {
+    const since = new Date(Date.now() - hours * 3_600_000).toISOString();
+    const { results } = await this.db
+      .prepare("SELECT key_id, provider, at, kind, run FROM key_hits WHERE at >= ? ORDER BY at")
+      .bind(since)
+      .all<{ key_id: number; provider: string; at: string; kind: string; run: number }>();
+    return (results ?? []).map((r) => ({ keyId: r.key_id, provider: r.provider, at: r.at, kind: r.kind, run: r.run }));
   }
 
   /**

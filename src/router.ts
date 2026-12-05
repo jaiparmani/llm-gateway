@@ -316,7 +316,7 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
     if (
       path.startsWith("/v1/keys") || path.startsWith("/v1/clients") ||
       path === "/v1/usage" || path === "/v1/models" ||
-      path === "/v1/limits" || path === "/v1/latency" || path === "/v1/reliability" || path.startsWith("/v1/insights") ||
+      path === "/v1/limits" || path === "/v1/latency" || path === "/v1/reliability" || path === "/v1/headroom" || path.startsWith("/v1/insights") ||
       path === "/v1/dashboard" || path.startsWith("/v1/requests") ||
       path.startsWith("/v1/pricing") || path.startsWith("/v1/analytics") ||
       path.startsWith("/v1/applications") || path.startsWith("/v1/routing") ||
@@ -488,6 +488,13 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
     // here is a guessed provider quota.
     if (path === "/v1/limits" && method === "GET") {
       return json(await deps.gateway.limitsView());
+    }
+
+    // Requests the pool can take before a key is hit — measured runs, not
+    // guessed quotas; see Gateway.headroomView.
+    if (path === "/v1/headroom" && method === "GET") {
+      const hours = Number(url.searchParams.get("hours") ?? 24) || 24;
+      return json(await deps.gateway.headroomView(hours));
     }
 
     // Retry economics — raw counts; see Store.retryStats for the honest

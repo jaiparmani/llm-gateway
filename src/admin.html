@@ -98,6 +98,12 @@
   .spark i{display:block;width:2px;min-height:1px;border-radius:1px;background:var(--accent);opacity:.6}
   .error-row{padding:6px 10px;margin-top:4px;background:rgba(239,95,123,.04);border:1px solid rgba(239,95,123,.1);border-radius:6px;font-size:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
   .error-row .er-time{color:var(--text-3)}.error-row .er-code{color:var(--rose)}.error-row .er-key{color:var(--text-2)}
+  .hr-box{position:relative;height:14px;margin:12px 0 4px}
+  .hr-box .axis{position:absolute;left:0;right:0;top:6px;height:2px;background:var(--border)}
+  .hr-box .whisk{position:absolute;top:6px;height:2px;background:var(--text-3)}
+  .hr-box .iqr{position:absolute;top:1px;height:12px;border-radius:3px;background:var(--accent-dim);border:1px solid var(--accent)}
+  .hr-box .med{position:absolute;top:-1px;width:2px;height:16px;background:var(--accent)}
+  .hr-ends{display:flex;justify-content:space-between;font-size:9px;color:var(--text-3)}
   .sec{font-size:10px;color:var(--text-3);margin:14px 0 4px;padding-bottom:4px;border-bottom:1px solid var(--border)}
   .probe{margin-top:4px;font-size:10px}
 
@@ -327,6 +333,7 @@
           <div class="card"><p class="label">Recent errors</p><div id="errList"></div></div>
         </div>
         <div>
+          <div class="card"><p class="label">Headroom <span class="dim" style="text-transform:none;letter-spacing:0;font-weight:400">requests before any key is hit</span></p><div id="hrBody"><p class="dim">Loading…</p></div></div>
           <div class="card"><p class="label">API rate limits <span class="dim" style="text-transform:none;letter-spacing:0;font-weight:400">per key per window</span></p><div id="rlList"></div></div>
           <div class="card"><p class="label">Usage by client</p><div id="usageByClient"></div></div>
           <div class="card"><p class="label">Cost by provider</p><div id="costByProvider"></div></div>
@@ -376,6 +383,7 @@
 
   async function refreshConsole() {
     if (!token) return;
+    loadHeadroom(timelineHours);
     try {
       const h = timelineHours;
       const costDays = Math.max(1, Math.ceil(h / 24));
@@ -418,6 +426,62 @@
       <div class="metric-card"><div class="k">P50 / P95</div><div class="v">${fmtMs(d.latency.p50)}</div><div class="sub ${(d.latency.p95||0)>5000?"warn":""}">${fmtMs(d.latency.p95)}</div></div>
       <div class="metric-card"><div class="k">Keys</div><div class="v">${d.keys.total}</div></div>
       <div class="metric-card"><div class="k">24h tokens</div><div class="v">${((d.tokens.inputLast24h + d.tokens.outputLast24h) / 1000).toFixed(1)}k</div><div class="sub">${(d.tokens.inputLast24h/1000).toFixed(1)}k in / ${(d.tokens.outputLast24h/1000).toFixed(1)}k out</div></div>`;
+  }
+
+  // ── headroom: requests the pool takes before a key is hit ───────────────
+  async function loadHeadroom(h) {
+    try { renderHeadroom(await api("/v1/headroom?hours=" + h)); }
+    catch (e) { const el = $("#hrBody"); if (el && e.message !== "unauthorized") el.innerHTML = '<p class="err">' + esc(e.message) + "</p>"; }
+  }
+  function renderHeadroom(H) {
+    const el = $("#hrBody"); if (!el) return;
+    const n = (x) => x === null || x === undefined ? "—" : Number(x).toLocaleString(undefined, { maximumFractionDigits: 1 });
+    const range = (r) => r ? `${n(r.low)}–${n(r.high)}` : "";
+    const R = H.runs, P = H.pool;
+    const nowCls = !P.availableKeys ? "bad" : P.now && P.now.typical === 0 ? "warn" : "ok";
+    const head = `
+      <div class="grid">
+        <div title="What the keys available right now have left before one is hit: each key's typical run minus what it has served since its last hit."><div class="k">Left now</div>
+          <div class="v ${nowCls}">${P.now ? "~" + n(P.now.typical) : P.availableKeys ? "?" : "0"}</div>
+          <div class="dim">${P.now ? range(P.now) + " range" : P.availableKeys ? "no runs yet" : "no key available"}</div></div>
+        <div title="One full pass of every unpaused key, from a fresh start."><div class="k">Per cycle</div>
+          <div class="v">${P.perCycle ? "~" + n(P.perCycle.typical) : "—"}</div>
+          <div class="dim">${P.perCycle ? range(P.perCycle) + " range" : ""}</div></div>
+        <div><div class="k">Runs measured</div><div class="v">${R ? n(R.count) : 0}</div>
+          <div class="dim">${R ? `${n(H.byKind.rateLimited?.count || 0)} 429 / ${n(H.byKind.failure?.count || 0)} fail` : ""}</div></div>
+      </div>`;
+    if (!R) {
+      el.innerHTML = head + '<p class="dim" style="margin-top:10px">No key has been hit in this window yet, so there is nothing to measure. A run is counted from a key\'s first 429 or failure.</p>';
+      return;
+    }
+    const pos = (x) => (R.max ? (x / R.max) * 100 : 0).toFixed(1);
+    const box = `
+      <div class="hr-box" title="min · p25–p75 · median · max">
+        <div class="axis"></div>
+        <div class="whisk" style="left:${pos(R.min)}%;width:${(pos(R.max) - pos(R.min)).toFixed(1)}%"></div>
+        <div class="iqr" style="left:${pos(R.p25)}%;width:${Math.max(0.8, pos(R.p75) - pos(R.p25)).toFixed(1)}%"></div>
+        <div class="med" style="left:calc(${pos(R.median)}% - 1px)"></div>
+      </div>
+      <div class="hr-ends"><span>${n(R.min)}</span><span>median ${n(R.median)}</span><span>${n(R.max)}</span></div>`;
+    const stats = [["Min", R.min], ["P10", R.p10], ["P25", R.p25], ["Median", R.median], ["Mean", R.mean], ["P75", R.p75], ["P90", R.p90], ["P99", R.p99], ["Max", R.max]];
+    const grid = `<p class="sec">Requests per key before it is hit</p>${box}
+      <div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(60px,1fr));gap:8px;margin-top:10px">
+        ${stats.map(([k, v]) => `<div><div class="k">${k}</div><div class="v" style="font-size:14px">${n(v)}</div></div>`).join("")}
+      </div>`;
+    const prov = H.byProvider.filter((p) => p.runs).map((p) => `<div class="item"><div class="grow"><b>${esc(p.label)}</b> <span class="dim">${p.keys} key${p.keys === 1 ? "" : "s"} · ${n(p.runs.count)} runs</span></div>
+        <div class="num" style="font-size:11px">${n(p.runs.min)} <span class="dim">/</span> <b>${n(p.runs.median)}</b> <span class="dim">/</span> ${n(p.runs.max)}</div></div>`).join("");
+    const keys = H.keys.map((k) => {
+      const dot = k.available ? "green" : "amber";
+      const basis = k.basis === "provider" ? ' <span class="dim">(provider)</span>' : "";
+      const left = k.left ? `~${n(k.left.typical)} left${basis}` : '<span class="dim">unknown</span>';
+      const own = k.runs ? `<span class="dim">${n(k.runs.min)}/${n(k.runs.median)}/${n(k.runs.max)}</span>` : "";
+      return `<div class="item" style="font-size:11px"><span class="health-dot ${dot}"></span><div class="grow"><b>${esc(k.masked)}</b> ${own}</div>
+        <div class="num" style="text-align:right">${left}<div class="dim">${n(k.callsSinceHit)} since last hit</div></div></div>`;
+    }).join("");
+    el.innerHTML = head + grid +
+      (prov ? '<p class="sec">By provider <span style="float:right">min / median / max</span></p>' + prov : "") +
+      (keys ? `<details class="collapsible" style="margin-top:10px"><summary><span class="arrow">&#9654;</span> <span class="dim">Per key (${H.keys.length})</span></summary>${keys}</details>` : "") +
+      `<p class="dim" style="margin-top:8px">A run is the calls one key served between two hits (a 429 or a failure). Measured from traffic, not provider quotas.</p>`;
   }
 
   function renderLatency(lat) {

@@ -49,10 +49,27 @@ CREATE TABLE IF NOT EXISTS api_keys (
     rate_limit_remaining INTEGER,
     rate_limit_reset     TEXT,
     rate_limit_observed_at TEXT,
+    -- Calls served since the key was last hit (429 or real failure); -1
+    -- while inside a hit episode. See migrations/0012 and key_hits below.
+    calls_since_hit      INTEGER NOT NULL DEFAULT 0,
     created_at           TEXT    NOT NULL
 );
 CREATE INDEX IF NOT EXISTS api_keys_position ON api_keys (position, id);
 CREATE INDEX IF NOT EXISTS api_keys_provider ON api_keys (provider);
+
+-- One row per finished run: a key served `run` calls, then was hit. The raw
+-- material for "how many requests before a key is affected" — measured, not
+-- a guessed quota. See Store.headroomRuns.
+CREATE TABLE IF NOT EXISTS key_hits (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    key_id   INTEGER NOT NULL,
+    provider TEXT    NOT NULL,
+    at       TEXT    NOT NULL,
+    kind     TEXT    NOT NULL,
+    run      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS key_hits_at ON key_hits (at DESC);
+CREATE INDEX IF NOT EXISTS key_hits_key_at ON key_hits (key_id, at DESC);
 
 -- The provider-wide equivalent of api_keys.paused_at — existence of a row
 -- means that provider is stopped, regardless of which keys it has.

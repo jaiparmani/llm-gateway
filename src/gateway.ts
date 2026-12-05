@@ -512,10 +512,12 @@ export class Gateway {
       return;
     }
     if (e instanceof UpstreamUnavailable) {
-      await this.store.pushToBack(key.id, false, new Date(Date.now() + TRANSIENT_COOLDOWN_MS).toISOString());
+      // Cooled down, so the key is hit — counted as a failure for headroom.
+      await this.store.pushToBack(key.id, false, new Date(Date.now() + TRANSIENT_COOLDOWN_MS).toISOString(), true);
       return;
     }
-    await this.store.pushToBack(key.id, false);
+    // A bad model reply is the model's fault, not the key's: it served the call.
+    await this.store.pushToBack(key.id, false, null, !(e instanceof BadModelOutput));
     if (e instanceof BadModelOutput) return;
     await this.store.recordFailure(key.id, e.message, e instanceof KeyRejected ? AUTH_PAUSE_THRESHOLD : null);
   }
@@ -1024,6 +1026,109 @@ export class Gateway {
   }
 
   /**
+   * How many requests the gateway can take before a key is hit (a 429 or a
+   * real failure). Built only from runs that already happened — a "run" is
+   * the calls one key served between two hits (see Store.pushToBack) — so
+   * nothing here is a guessed provider quota.
+   *
+   * Per key, the expected run comes from that key's own runs, or its
+   * provider's when the key has none yet. `pool.now` is what the currently
+   * available keys have left: each key's expected run minus what it has
+   * already served since its last hit. `pool.perCycle` is the whole pool's
+   * run, ignoring where each key is now. Both come as low (min), typical
+   * (median) and high (max).
+   */
+  async headroomView(hours = 24): Promise<{
+    windowHours: number;
+    runs: RunStats | null;
+    byKind: { rateLimited: RunStats | null; failure: RunStats | null };
+    byProvider: { provider: string; label: string; keys: number; runs: RunStats | null }[];
+    keys: {
+      id: number; masked: string; provider: string; available: boolean; callsSinceHit: number;
+      runs: RunStats | null; basis: "key" | "provider" | "none";
+      left: { low: number; typical: number; high: number } | null;
+    }[];
+    pool: {
+      availableKeys: number; estimatedKeys: number; unknownKeys: number;
+      now: { low: number; typical: number; high: number } | null;
+      perCycle: { low: number; typical: number; high: number } | null;
+    };
+  }> {
+    const keys = await this.store.publicKeys();
+    const pausedProviders = await this.store.pausedProviders();
+    const runs = await this.store.headroomRuns(hours);
+    const now = Date.now();
+
+    const runsByKey = new Map<number, number[]>();
+    const runsByProvider = new Map<string, number[]>();
+    for (const r of runs) {
+      runsByKey.set(r.keyId, [...(runsByKey.get(r.keyId) ?? []), r.run]);
+      runsByProvider.set(r.provider, [...(runsByProvider.get(r.provider) ?? []), r.run]);
+    }
+    const providerStats = new Map([...runsByProvider].map(([p, v]) => [p, runStats(v)]));
+
+    const keyRows = keys.map((k) => {
+      const paused = k.paused || pausedProviders.has(k.provider);
+      const limited = k.rateLimitedUntil !== null && Date.parse(k.rateLimitedUntil) > now;
+      const own = runStats(runsByKey.get(k.id) ?? []);
+      const basis: "key" | "provider" | "none" = own ? "key" : providerStats.get(k.provider) ? "provider" : "none";
+      const est = own ?? providerStats.get(k.provider) ?? null;
+      const left = est
+        ? {
+            low: Math.max(est.min - k.callsSinceHit, 0),
+            typical: Math.max(Math.round(est.median) - k.callsSinceHit, 0),
+            high: Math.max(est.max - k.callsSinceHit, 0),
+          }
+        : null;
+      return {
+        id: k.id, masked: k.masked, provider: k.provider,
+        available: !paused && !k.benched && !limited,
+        usable: !paused,
+        callsSinceHit: k.callsSinceHit,
+        runs: own, basis, left, est,
+      };
+    });
+
+    const sum = (list: typeof keyRows, pick: (r: (typeof keyRows)[number]) => { low: number; typical: number; high: number }) =>
+      list.length
+        ? list.reduce((acc, r) => {
+            const v = pick(r);
+            return { low: acc.low + v.low, typical: acc.typical + v.typical, high: acc.high + v.high };
+          }, { low: 0, typical: 0, high: 0 })
+        : null;
+    const available = keyRows.filter((r) => r.available);
+    const availableKnown = available.filter((r) => r.left);
+    const usableKnown = keyRows.filter((r) => r.usable && r.est);
+
+    const byProviderKeys = new Map<string, number>();
+    for (const k of keys) byProviderKeys.set(k.provider, (byProviderKeys.get(k.provider) ?? 0) + 1);
+    const providerIdsSeen = new Set([...byProviderKeys.keys(), ...runsByProvider.keys()]);
+
+    return {
+      windowHours: hours,
+      runs: runStats(runs.map((r) => r.run)),
+      byKind: {
+        rateLimited: runStats(runs.filter((r) => r.kind === "rate_limited").map((r) => r.run)),
+        failure: runStats(runs.filter((r) => r.kind === "failure").map((r) => r.run)),
+      },
+      byProvider: [...providerIdsSeen].map((id) => ({
+        provider: id,
+        label: providerOf(id).label,
+        keys: byProviderKeys.get(id) ?? 0,
+        runs: providerStats.get(id) ?? null,
+      })).sort((a, b) => (b.runs?.count ?? 0) - (a.runs?.count ?? 0)),
+      keys: keyRows.map(({ usable: _u, est: _e, ...r }) => r),
+      pool: {
+        availableKeys: available.length,
+        estimatedKeys: availableKnown.length,
+        unknownKeys: available.length - availableKnown.length,
+        now: sum(availableKnown, (r) => r.left!),
+        perCycle: sum(usableKnown, (r) => ({ low: r.est!.min, typical: Math.round(r.est!.median), high: r.est!.max })),
+      },
+    };
+  }
+
+  /**
    * Every provider's model, and where it comes from — for the admin console's
    * "default models" card. `effective` is exactly what `modelFor` would pick.
    */
@@ -1049,6 +1154,28 @@ export class Gateway {
     await this.store.setModelOverride(provider, model.trim());
     return true;
   }
+}
+
+export interface RunStats {
+  count: number; min: number; p10: number; p25: number; median: number;
+  mean: number; p75: number; p90: number; p99: number; max: number; total: number;
+}
+
+/** Distribution of run lengths, with linearly interpolated percentiles. Null when there are none. */
+export function runStats(values: number[]): RunStats | null {
+  if (!values.length) return null;
+  const v = [...values].sort((a, b) => a - b);
+  const q = (p: number) => {
+    const pos = (v.length - 1) * p;
+    const lo = Math.floor(pos);
+    const hi = Math.ceil(pos);
+    return Math.round((v[lo]! + (v[hi]! - v[lo]!) * (pos - lo)) * 10) / 10;
+  };
+  const total = v.reduce((a, b) => a + b, 0);
+  return {
+    count: v.length, min: v[0]!, p10: q(0.1), p25: q(0.25), median: q(0.5),
+    mean: Math.round((total / v.length) * 10) / 10, p75: q(0.75), p90: q(0.9), p99: q(0.99), max: v[v.length - 1]!, total,
+  };
 }
 
 /**
