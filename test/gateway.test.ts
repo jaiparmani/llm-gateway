@@ -1559,6 +1559,118 @@ const kI = hr2.body.keys.find((k: any) => k.callsSinceHit === 0);
 check("a key with no runs of its own uses its provider's", kI && kI.basis === "provider" && kI.left.typical === 3, hr2.body.keys);
 check("the pool adds both keys up", hr2.body.pool.now.typical === 4 && hr2.body.pool.availableKeys === 2, hr2.body.pool);
 check("headroom never includes key values", !hr2.raw.includes(keyOf("h")), hr2.raw.slice(0, 200));
+// ═══════════════════════════════════════════════════════════════════════════
+console.log("\n── capability routing: the committee route ──");
+{
+  const { capabilityOf, meetsProfile, ROUTE_PROFILES, PROFILE_FALLBACK_MODEL } = await import("../src/capabilities.ts");
+  const bar = ROUTE_PROFILES.committee!;
+  check("registry: the 1.7B model is tiny and below the committee bar",
+    capabilityOf("liquid/lfm-3-1.7b:free")?.size === "tiny" && !meetsProfile("liquid/lfm-3-1.7b:free", bar));
+  check("registry: an unlisted model with a small parameter count is still caught",
+    capabilityOf("someone/new-model-3b:free")?.size === "tiny" && !meetsProfile("someone/new-model-3b:free", bar));
+  check("registry: openrouter/free never clears a bar", !meetsProfile("openrouter/free", bar));
+  check("registry: an unknown model never clears a bar", !meetsProfile("mystery/model", bar));
+  check("registry: gpt-oss-120b clears it under every provider's spelling",
+    ["gpt-oss-120b", "openai/gpt-oss-120b", "@cf/openai/gpt-oss-120b"].every((m) => meetsProfile(m, bar)));
+  check("registry: every provider fallback clears the committee bar",
+    Object.values(PROFILE_FALLBACK_MODEL).every((m) => meetsProfile(m, bar)), PROFILE_FALLBACK_MODEL);
+  check("registry: the OpenRouter fallback is a :free model", PROFILE_FALLBACK_MODEL.openrouter!.endsWith(":free"));
+
+  const rDb = makeD1(schema);
+  const rStore = new Store(rDb);
+  const rGateway = new Gateway(rStore, { defaultModel: "openrouter/free", upstreamUrl, timeoutMs: 5000 });
+  const rDeps = withWaitUntil({ store: rStore, gateway: rGateway, adminToken: "admin-t0ken" });
+  const rReq = reqFor(rDeps);
+  const token = await rStore.issueClient("finance-mf");
+  const withHeader = async (path: string, body: unknown, headers: Record<string, string>) => {
+    const res = await handle(new Request(`http://x${path}`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    }), rDeps);
+    const text = await res.text();
+    return { status: res.status, body: JSON.parse(text), headers: res.headers };
+  };
+  const msgs = [{ role: "user", content: "review" }];
+
+  // No keys yet.
+  const noKeys = await rReq("POST", "/v1/json", { messages: msgs, route: "committee" }, token);
+  check("committee route with no keys at all is still no_keys_configured", noKeys.status === 503 && noKeys.body.error.code === "no_keys_configured", noKeys.body);
+
+  // Only an NVIDIA key: no capable model on that provider.
+  await rStore.addKey("nvapi-" + "n".repeat(48), "", "nvidia");
+  const noCapable = await rReq("POST", "/v1/json", { messages: msgs, route: "committee" }, token);
+  check("committee route with only incapable providers is no_capable_model, not a 429",
+    noCapable.status === 503 && noCapable.body.error.code === "no_capable_model", noCapable.body);
+
+  const unknown = await rReq("POST", "/v1/json", { messages: msgs, route: "nope" }, token);
+  check("an unknown route is a 400", unknown.status === 400 && unknown.body.error.code === "unknown_route", unknown.body);
+
+  await rStore.addKey(keyOf("r"), "", "openrouter");
+  await rStore.addKey("gsk_" + "g".repeat(40), "", "groq");
+
+  // The committee route never asks for openrouter/free or the NVIDIA model.
+  seen.length = 0;
+  script = [say('{"verdict":"hold"}', "google/gemma-4-31b-it:free")];
+  const ok = await rReq("POST", "/v1/json", { messages: msgs, route: "committee" }, token);
+  const askedModels = seen.map((x) => x.body.model);
+  check("committee: replies with the parsed object", ok.status === 200 && ok.body.data.verdict === "hold", ok.body);
+  check("committee: x_gateway names the route", ok.body.x_gateway?.route === "committee", ok.body.x_gateway);
+  check("committee: never asks for openrouter/free or an incapable model",
+    askedModels.every((m) => m !== "openrouter/free" && !String(m).includes("nemotron")), askedModels);
+  check("committee: OpenRouter is asked for its free fallback model",
+    askedModels.includes("google/gemma-4-31b-it:free") || askedModels.includes("openai/gpt-oss-120b"), askedModels);
+
+  // A tiny model that answers anyway (a meta-router swap) does not count.
+  seen.length = 0;
+  script = [say('{"verdict":"sell"}', "liquid/lfm-3-1.7b:free"), say('{"verdict":"hold"}', "openai/gpt-oss-120b")];
+  const swapped = await rReq("POST", "/v1/json", { messages: msgs, route: "committee" }, token);
+  check("committee: a reply served by a tiny model is discarded and the next key serves it",
+    swapped.status === 200 && swapped.body.data.verdict === "hold" && swapped.body.model === "openai/gpt-oss-120b" && seen.length === 2,
+    { body: swapped.body, calls: seen.length });
+
+  // The header works as well as the body field.
+  seen.length = 0;
+  script = [say('{"verdict":"hold"}', "openai/gpt-oss-120b")];
+  const viaHeader = await withHeader("/v1/chat/completions", { messages: msgs }, { "x-route": "committee" });
+  check("X-Route: committee works on /v1/chat/completions", viaHeader.status === 200 && viaHeader.body.x_gateway.route === "committee"
+    && seen.every((x) => x.body.model !== "openrouter/free"), viaHeader.body);
+
+  // Without a route, the old behaviour is untouched.
+  seen.length = 0;
+  script = [say("hi", "anything/at-all"), say("hi"), say("hi")];
+  await rReq("POST", "/v1/chat/completions", { messages: msgs }, token);
+  const plain = await rReq("POST", "/v1/chat/completions", { messages: msgs }, token);
+  check("no route: the default pool is untouched (openrouter/free is still asked for)",
+    plain.status === 200 && plain.body.x_gateway.route === "default" && seen.some((x) => x.body.model === "openrouter/free"), seen.map((x) => x.body.model));
+
+  // /v1/json: an empty object is not an answer, and the retry goes to another model.
+  seen.length = 0;
+  script = [say("{}", "openai/gpt-oss-120b"), say('{"verdict":"buy"}', "google/gemma-4-31b-it:free")];
+  const empty = await rReq("POST", "/v1/json", { messages: msgs, route: "committee" }, token);
+  check("/v1/json: an empty {} is retried, not returned", empty.status === 200 && empty.body.data.verdict === "buy" && empty.body.attempts === 2, empty.body);
+  check("/v1/json: the retry asks a different model", seen.length === 2 && seen[0]!.body.model !== seen[1]!.body.model, seen.map((x) => x.body.model));
+  check("/v1/json: the retry tells the model its object was empty",
+    JSON.stringify(seen[1]!.body.messages).includes("empty"), seen[1]?.body.messages);
+
+  seen.length = 0;
+  script = [say("{}"), say("{}"), say("{}")];
+  const allEmpty = await rReq("POST", "/v1/json", { messages: msgs }, token);
+  check("/v1/json: empty objects every time end as bad_model_output", allEmpty.status === 502 && allEmpty.body.error.code === "bad_model_output", allEmpty.body);
+
+  // 429 quota resets pass through, in the body and as Retry-After.
+  seen.length = 0;
+  script = [rateLimitedUntil(120_000), rateLimitedUntil(120_000), rateLimitedUntil(120_000)];
+  const limited = await withHeader("/v1/json", { messages: msgs, route: "committee" }, {});
+  const retryAfter = Number(limited.headers.get("retry-after"));
+  check("/v1/json: a spent quota is a 429 with reset_at", limited.status === 429 && typeof limited.body.error.reset_at === "string", limited.body);
+  check("/v1/json: and a Retry-After header near the provider's reset", retryAfter > 60 && retryAfter <= 121, retryAfter);
+
+  const routes = await rReq("GET", "/v1/routes");
+  const committee = routes.body.routes.find((r: any) => r.name === "committee");
+  check("GET /v1/routes lists the committee bar and its models, without the tiny one",
+    routes.status === 200 && committee?.minSize === "medium" && committee.models.includes("gpt-oss-120b") && !committee.models.includes("lfm-3-1.7b"), routes.body);
+}
 
 stub.close();
 console.log(failures ? `\n${failures} failing` : "\nall passing");

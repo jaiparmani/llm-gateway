@@ -1,4 +1,5 @@
-import { Gateway, GatewayError, generateRequestId, type Message } from "./gateway.ts";
+import { MODEL_CAPABILITIES, meetsProfile, ROUTE_PROFILES } from "./capabilities.ts";
+import { Gateway, GatewayError, generateRequestId, RateLimited, routeProfile, type Message } from "./gateway.ts";
 import { chatMessages, insightsMessages, parseHistory, parseInsightsResult } from "./insights.ts";
 import { intentMessages, parseIntentOptions, resolveIntent } from "./intent.ts";
 import { isKnownProvider, PROVIDERS, providerOf } from "./providers.ts";
@@ -111,6 +112,20 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
       return json(await deps.gateway.availabilityView());
     }
 
+    // ── route profiles ──────────────────────────────────────────────────────
+    // Public, like /v1/providers: which routes exist, their bar, and which
+    // registered free models clear it. No keys, no usage.
+    if (path === "/v1/routes" && method === "GET") {
+      return json({
+        routes: Object.entries(ROUTE_PROFILES).map(([name, profile]) => ({
+          name,
+          ...profile,
+          models: Object.keys(MODEL_CAPABILITIES).filter((m) => meetsProfile(m, profile)),
+        })),
+        models: MODEL_CAPABILITIES,
+      });
+    }
+
     // ── inference ───────────────────────────────────────────────────────────
     if (path === "/v1/chat/completions" || path === "/v1/json") {
       const auth = await deps.store.authenticateClient(bearer);
@@ -132,14 +147,23 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
       }
       const requestId = generateRequestId();
       const startMs = Date.now();
+      // A route profile restricts the pool to models strong enough for it —
+      // body `route` wins over an `X-Route` header. See src/capabilities.ts.
+      const rawRoute = body.route ?? request.headers.get("x-route") ?? undefined;
+      if (rawRoute !== undefined && typeof rawRoute !== "string") {
+        return json({ error: { code: "validation_failed", message: "`route` must be a string." } }, 400);
+      }
+      const route = rawRoute?.trim() || undefined;
 
       try {
+        routeProfile(route);
         if (path === "/v1/json") {
           const { data, completion } = await deps.gateway.json(messages, {
             model: body.model,
             maxTokens: body.max_tokens,
             expectKey: body.expect_key,
             maxAttempts: body.max_attempts,
+            route,
           });
           await record(deps, client, {
             model: completion.model, keyMasked: completion.keyMasked, keyId: completion.keyId, provider: completion.provider,
@@ -152,7 +176,7 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
             model: completion.model,
             attempts: completion.attempts,
             usage: { input_tokens: completion.inputTokens, output_tokens: completion.outputTokens },
-            x_gateway: { key: completion.keyMasked, request_id: requestId },
+            x_gateway: { key: completion.keyMasked, request_id: requestId, route: route ?? "default" },
           });
         }
 
@@ -162,6 +186,7 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
             maxTokens: body.max_tokens,
             jsonObject: body.response_format?.type === "json_object",
             requestId,
+            route,
           });
           deps.waitUntil(streamResult.outcome.then((o) =>
             record(deps, client, {
@@ -187,6 +212,7 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
           maxTokens: body.max_tokens,
           jsonObject: body.response_format?.type === "json_object",
           requestId,
+          route,
         });
         const latencyMs = Date.now() - startMs;
         await record(deps, client, {
@@ -206,12 +232,12 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
             completion_tokens: completion.outputTokens ?? 0,
             total_tokens: (completion.inputTokens ?? 0) + (completion.outputTokens ?? 0),
           },
-          x_gateway: { key: completion.keyMasked, keys_tried: completion.keysTried, request_id: requestId, latency_ms: latencyMs },
+          x_gateway: { key: completion.keyMasked, keys_tried: completion.keysTried, request_id: requestId, latency_ms: latencyMs, route: route ?? "default" },
         });
       } catch (e) {
         if (e instanceof GatewayError) {
           await recordGatewayError(deps, client, e, requestId, Date.now() - startMs);
-          return jsonWithRequestId({ error: { code: e.code, message: e.message, ...e.extra } }, e.status, requestId);
+          return gatewayErrorResponse(e, requestId);
         }
         throw e;
       }
@@ -257,7 +283,7 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
       } catch (e) {
         if (e instanceof GatewayError) {
           await recordGatewayError(deps, client, e, requestId, Date.now() - startMs);
-          return jsonWithRequestId({ error: { code: e.code, message: e.message, ...e.extra } }, e.status, requestId);
+          return gatewayErrorResponse(e, requestId);
         }
         throw e;
       }
@@ -306,7 +332,7 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
       } catch (e) {
         if (e instanceof GatewayError) {
           await recordGatewayError(deps, client, e, requestId, Date.now() - startMs);
-          return jsonWithRequestId({ error: { code: e.code, message: e.message, ...e.extra } }, e.status, requestId);
+          return gatewayErrorResponse(e, requestId);
         }
         throw e;
       }
@@ -837,6 +863,20 @@ async function recordGatewayError(
   });
 }
 
+/**
+ * A GatewayError as the caller sees it. A quota reset also goes out as the
+ * standard Retry-After header, so a caller's queue can wait exactly as long
+ * as the provider said rather than parsing the body.
+ */
+function gatewayErrorResponse(e: GatewayError, requestId: string): Response {
+  const res = jsonWithRequestId({ error: { code: e.code, message: e.message, ...e.extra } }, e.status, requestId);
+  if (e instanceof RateLimited && e.resetAt) {
+    const seconds = Math.max(1, Math.ceil((Date.parse(e.resetAt) - Date.now()) / 1000));
+    res.headers.set("retry-after", String(seconds));
+  }
+  return res;
+}
+
 function jsonWithRequestId(data: unknown, status: number, requestId: string): Response {
   const headers: Record<string, string> = { "content-type": "application/json; charset=utf-8", ...CORS, "x-request-id": requestId };
   // A 429 that knows its reset tells the caller when to come back, so a
@@ -911,7 +951,7 @@ function parseMessages(raw: unknown): Message[] | null {
 
 const CORS: Record<string, string> = {
   "access-control-allow-origin": "*",
-  "access-control-allow-headers": "authorization, content-type",
+  "access-control-allow-headers": "authorization, content-type, x-route",
   "access-control-allow-methods": "GET, POST, DELETE, OPTIONS",
 };
 

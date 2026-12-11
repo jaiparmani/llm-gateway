@@ -1,5 +1,13 @@
 import { extractJson, SalvageError } from "./salvage.ts";
 import { isKnownProvider, providerIds, providerOf, resolveKey } from "./providers.ts";
+import {
+  capabilityOf,
+  meetsProfile,
+  normaliseModelId,
+  PROFILE_FALLBACK_MODEL,
+  ROUTE_PROFILES,
+  type RouteProfile,
+} from "./capabilities.ts";
 import { AUTH_PAUSE_THRESHOLD, Store, type ApiKeyRow } from "./store.ts";
 
 /**
@@ -14,6 +22,10 @@ import { AUTH_PAUSE_THRESHOLD, Store, type ApiKeyRow } from "./store.ts";
 
 export const RETRY_INSTRUCTION =
   "That was not usable. Reply with ONLY a JSON object — no prose, no code fences.";
+
+/** The follow-up when a model answered `{}` — valid JSON, but nothing in it. */
+export const EMPTY_OBJECT_INSTRUCTION =
+  "That JSON object was empty. Reply with ONLY a JSON object that contains every field the task asked for.";
 
 export class GatewayError extends Error {
   status = 502;
@@ -59,6 +71,31 @@ export class RateLimited extends GatewayError {
 export class BadModelOutput extends GatewayError {
   override status = 502;
   override code = "bad_model_output";
+}
+
+/** A caller named a `route` this gateway has no profile for. */
+export class UnknownRoute extends GatewayError {
+  override status = 400;
+  override code = "unknown_route";
+}
+
+/**
+ * Keys exist, but none of them can reach a model strong enough for the
+ * route profile asked for. Not a 429 — there is no reset to wait for.
+ */
+export class NoCapableModel extends GatewayError {
+  override status = 503;
+  override code = "no_capable_model";
+}
+
+/** The profile for a route name, null for no route; throws `UnknownRoute` for a name with no profile. */
+export function routeProfile(route: string | null | undefined): RouteProfile | null {
+  if (route === undefined || route === null || route === "" || route === "default") return null;
+  const profile = Object.prototype.hasOwnProperty.call(ROUTE_PROFILES, route) ? ROUTE_PROFILES[route] : undefined;
+  if (!profile) {
+    throw new UnknownRoute(`Unknown route "${String(route).slice(0, 40)}". Known routes: default, ${Object.keys(ROUTE_PROFILES).join(", ")}.`);
+  }
+  return profile;
 }
 
 /**
@@ -445,10 +482,17 @@ export class Gateway {
    * `chatStream()`, and `embed()` so this rule is written, and tested,
    * exactly once.
    */
-  private async usableKeys(predicate?: (k: ApiKeyRow) => boolean): Promise<ApiKeyRow[]> {
+  private async usableKeys(
+    predicate?: (k: ApiKeyRow) => boolean,
+    noneMatch?: () => GatewayError,
+  ): Promise<ApiKeyRow[]> {
     const allKeys = await this.store.keys();
+    if (noneMatch && allKeys.length === 0) {
+      throw new NoKeysConfigured("No provider key is configured on the gateway. Add one at the admin page.");
+    }
     const candidates = predicate ? allKeys.filter(predicate) : allKeys;
     if (candidates.length === 0) {
+      if (noneMatch) throw noneMatch();
       throw new NoKeysConfigured(
         predicate
           ? "No key is configured for a provider with an embeddings endpoint (e.g. Mistral). Add one at the admin page."
@@ -557,23 +601,91 @@ export class Gateway {
     if (wait > 0 && wait <= cap) await sleep(wait);
   }
 
+  /**
+   * The model a key would be asked for on this call. Without a route
+   * profile that is the old rule — the caller's `model` on an OpenRouter
+   * key, else the provider's effective default. With one, each of those is
+   * used only if it clears the profile's bar, then the provider's
+   * registered fallback; null when nothing on that provider does, and the
+   * key sits this call out. On OpenRouter only `:free` ids are ever chosen
+   * under a profile, so a route can never reach a paid model.
+   */
+  private pickModel(
+    key: ApiKeyRow,
+    overrides: Record<string, string>,
+    requested: string | undefined,
+    profile: RouteProfile | null,
+  ): string | null {
+    const fromCaller = key.provider === "openrouter" && requested ? requested : undefined;
+    if (!profile) return fromCaller ?? this.modelFor(key.provider, overrides);
+    const ok = (m: string | undefined): m is string =>
+      !!m && meetsProfile(m, profile) && (key.provider !== "openrouter" || m.endsWith(":free"));
+    const candidates = [fromCaller, this.modelFor(key.provider, overrides), PROFILE_FALLBACK_MODEL[key.provider]];
+    return candidates.find(ok) ?? null;
+  }
+
+  /**
+   * The keys a call may use, each with the model it would be asked for.
+   * Under a route profile, keys with no capable model are left out before
+   * the attempt cap applies, and keys whose model is in `avoid` (it already
+   * failed this request) go to the back so a retry lands on another model.
+   */
+  private async plan(
+    opts: { model?: string; route?: string; avoidModels?: Set<string> },
+  ): Promise<{ key: ApiKeyRow; model: string }[]> {
+    const profile = routeProfile(opts.route);
+    const overrides = await this.store.modelOverrides();
+    const keys = profile
+      ? await this.usableKeys(
+          (k) => this.pickModel(k, overrides, opts.model, profile) !== null,
+          () =>
+            new NoCapableModel(
+              `No configured key can reach a model that meets the "${opts.route}" route's bar. Add a key for a provider with a capable free model (see GET /v1/routes).`,
+            ),
+        )
+      : await this.usableKeys();
+    await this.waitForEarliestReset(keys);
+    const planned = keys.map((key) => ({ key, model: this.pickModel(key, overrides, opts.model, profile)! }));
+    const avoid = opts.avoidModels;
+    if (!avoid?.size) return planned;
+    const fresh = planned.filter((p) => !avoid.has(normaliseModelId(p.model)));
+    const stale = planned.filter((p) => avoid.has(normaliseModelId(p.model)));
+    return [...fresh, ...stale];
+  }
+
   async chat(
     messages: Message[],
-    opts: { model?: string; maxTokens?: number; jsonObject?: boolean; requestId?: string } = {},
+    opts: {
+      model?: string;
+      maxTokens?: number;
+      jsonObject?: boolean;
+      requestId?: string;
+      /** A route profile name (see `ROUTE_PROFILES`); absent means the whole pool. */
+      route?: string;
+      /** Normalised model ids already tried and found wanting on this request — tried last. */
+      avoidModels?: Set<string>;
+    } = {},
   ): Promise<Completion> {
     const requestId = opts.requestId ?? generateRequestId();
     const startMs = Date.now();
-    const keys = await this.usableKeys();
-    await this.waitForEarliestReset(keys);
-    const overrides = await this.store.modelOverrides();
+    const profile = routeProfile(opts.route);
+    const planned = await this.plan(opts);
     const tried: string[] = [];
     const failures: GatewayError[] = [];
 
-    for (const key of keys) {
+    for (const { key, model } of planned) {
       tried.push(key.masked);
       try {
-        const model = key.provider === "openrouter" && opts.model ? opts.model : this.modelFor(key.provider, overrides);
         const completion = await this.post(messages, key, model, opts.maxTokens, !!opts.jsonObject, requestId);
+        // A meta-router (or a provider aliasing a name) can serve something
+        // other than what was asked for. If what actually answered is known
+        // to fall below the bar, the reply does not count — rotate on.
+        if (profile && capabilityOf(completion.model) && !meetsProfile(completion.model, profile)) {
+          throw attributed(
+            new BadModelOutput(`${completion.model} answered, which is below the "${opts.route}" route's bar.`),
+            key,
+          );
+        }
         await this.store.pushToBack(key.id, false);
         await this.store.clearFailures(key.id);
         completion.keysTried = tried;
@@ -604,18 +716,17 @@ export class Gateway {
    */
   async chatStream(
     messages: Message[],
-    opts: { model?: string; maxTokens?: number; jsonObject?: boolean; requestId?: string } = {},
+    opts: { model?: string; maxTokens?: number; jsonObject?: boolean; requestId?: string; route?: string } = {},
   ): Promise<StreamCompletion> {
     const requestId = opts.requestId ?? generateRequestId();
-    const keys = await this.usableKeys();
-    await this.waitForEarliestReset(keys);
-    const overrides = await this.store.modelOverrides();
+    // A stream commits to its key before the served model is known, so a
+    // route profile here only constrains which model is asked for.
+    const planned = await this.plan(opts);
     const tried: string[] = [];
     const failures: GatewayError[] = [];
 
-    for (const key of keys) {
+    for (const { key, model } of planned) {
       tried.push(key.masked);
-      const model = key.provider === "openrouter" && opts.model ? opts.model : this.modelFor(key.provider, overrides);
       const body: Record<string, unknown> = {
         model,
         messages,
@@ -769,29 +880,49 @@ export class Gateway {
    */
   async json(
     messages: Message[],
-    opts: { model?: string; maxTokens?: number; expectKey?: string; maxAttempts?: number } = {},
+    opts: { model?: string; maxTokens?: number; expectKey?: string; maxAttempts?: number; route?: string; requestId?: string } = {},
   ): Promise<{ data: Record<string, unknown>; completion: Completion }> {
-    const maxAttempts = Math.max(1, Math.min(opts.maxAttempts ?? 2, 4));
+    // A routed call is one a caller cannot afford to lose to one bad model,
+    // so it gets one more try by default.
+    const maxAttempts = Math.max(1, Math.min(opts.maxAttempts ?? (routeProfile(opts.route) ? 3 : 2), 4));
     let conversation = messages;
-    let lastError: SalvageError | null = null;
+    let lastError: Error | null = null;
     let lastKeysTried: string[] = [];
+    // Every model that answered unusably on this request; the next attempt
+    // goes to a different one first.
+    const avoidModels = new Set<string>();
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-      const completion = await this.chat(conversation, { ...opts, jsonObject: true });
+      const completion = await this.chat(conversation, { ...opts, jsonObject: true, avoidModels });
       lastKeysTried = completion.keysTried;
+      let data: Record<string, unknown>;
       try {
-        const data = extractJson(completion.content, opts.expectKey);
-        completion.attempts = attempt;
-        return { data, completion };
+        data = extractJson(completion.content, opts.expectKey);
       } catch (e) {
         if (!(e instanceof SalvageError)) throw e;
         lastError = e;
+        avoidModels.add(normaliseModelId(completion.model));
         conversation = [
           ...messages,
           { role: "assistant", content: completion.content.slice(0, 1000) },
           { role: "user", content: RETRY_INSTRUCTION },
         ];
+        continue;
       }
+      // `{}` parses, but it is not an answer — a caller that asked for an
+      // object wants something in it.
+      if (Object.keys(data).length === 0) {
+        lastError = new Error(`${completion.model} returned an empty JSON object.`);
+        avoidModels.add(normaliseModelId(completion.model));
+        conversation = [
+          ...messages,
+          { role: "assistant", content: "{}" },
+          { role: "user", content: EMPTY_OBJECT_INSTRUCTION },
+        ];
+        continue;
+      }
+      completion.attempts = attempt;
+      return { data, completion };
     }
 
     // Not attributed to a single key — every salvage round itself used

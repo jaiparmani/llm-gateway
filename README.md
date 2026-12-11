@@ -130,6 +130,18 @@ other, it shows up in the ledger under its own name, and nobody needs the admin 
 to have a conversation. Each reply says which model answered and which key served it,
 which the default pool makes worth knowing: it routes every call somewhere else.
 
+**Route profiles, for calls that need a strong model.** The free pool is fine for
+chat, but `openrouter/free` once answered an Investment Committee review with a 1.7B
+model, and another time with an empty `{}`. [`src/capabilities.ts`](src/capabilities.ts)
+holds a registry of free models — size class, JSON reliability, context length — and
+named profiles with a minimum bar. A call that names a profile only reaches keys that
+can serve a model clearing it: each key's default is used if it qualifies, else that
+provider's registered fallback (on OpenRouter only `:free` ids), else the key sits the
+call out. `openrouter/free`, unknown models, and anything whose name gives fewer than
+4B parameters never qualify. If a provider serves something other than what was asked
+and the model that answered is known to fall below the bar, that reply is thrown away
+and the next key serves the call. With no route, nothing changes.
+
 **A usage ledger.** Every call records which client, which model actually served it,
 which key, and the token counts — visible at `/` and `/v1/usage`.
 
@@ -138,7 +150,8 @@ which key, and the token counts — visible at `/` and `/v1/usage`.
 | | |
 |---|---|
 | `POST /v1/chat/completions` | **OpenAI-shaped.** An existing OpenRouter client moves here by changing one URL and one key. |
-| `POST /v1/json` | Salvages and validates server-side; returns a parsed object. |
+| `POST /v1/json` | Salvages and validates server-side; returns a parsed, **non-empty** object. A reply that will not parse, or parses to `{}`, is retried on a different model. A spent quota comes back as `429` with `reset_at` in the body and a `Retry-After` header. Takes `route` (below). |
+| `GET /v1/routes` | The route profiles, each one's bar, and which registered free models clear it. Public. |
 | `POST /v1/embeddings` | **OpenAI-shaped.** `{input: string \| string[], model?}` → `{data: [{embedding, index}]}`. Only reaches a key whose provider exposes an embeddings endpoint — see `ProviderDef.embeddings` in `src/providers.ts` (Mistral and Cloudflare). `503 no_keys_configured` with none added. |
 | `GET /v1/keys` · `POST` · `DELETE /v1/keys/{id}` | The rotation queue. `POST` takes a `provider` field (see `GET /v1/providers`), defaulting to `openrouter`. Each key reports whether it is currently benched or paused, and why. Admin token. Masked values only. |
 | `POST /v1/keys/{id}/test` | Asks the provider about that one key, outside the rotation. Admin token. |
@@ -229,6 +242,33 @@ The response shape is unchanged, so parsing, validation and retry logic on the c
 keep working untouched. Callers that want the hardening for free can move to
 `POST /v1/json` and delete their own copy of it.
 
+### Asking for the committee profile
+
+Send `route: "committee"` in the body (or an `X-Route: committee` header) on
+`/v1/json` or `/v1/chat/completions`:
+
+```bash
+curl https://<gateway>/v1/json \
+  -H "Authorization: Bearer lgw_..." -H "Content-Type: application/json" \
+  -d '{"route": "committee", "expect_key": "verdict",
+       "messages": [{"role": "user", "content": "Reply as JSON with a verdict field: ..."}]}'
+```
+
+The committee bar is: size class medium or larger, reliable JSON, at least 32k tokens
+of context (`GET /v1/routes` shows it and the models that clear it). On `/v1/json` a
+routed call gets three attempts by default instead of two, each retry going to a model
+that has not already failed this request. What to expect back:
+
+- `200` — `{data, model, attempts, x_gateway: {route: "committee", ...}}`; `model` is the one that actually answered.
+- `429` — every capable key is rate limited; wait for `Retry-After` / `error.reset_at`.
+- `502 bad_model_output` — every attempt was unusable or empty.
+- `503 no_capable_model` — keys exist, but none can reach a model that clears the bar.
+- `400 unknown_route` — the route name is not one of `GET /v1/routes`.
+
+Streaming (`stream: true`) honours the route when picking the model, but cannot
+discard a reply after it has started, so the served-model check applies only to
+non-streamed calls.
+
 [`docs/migrating-toolbox.md`](docs/migrating-toolbox.md) has that diff written out for
 the Django side, unapplied.
 
@@ -253,7 +293,7 @@ account, and nothing in this repo ever holds one.
 npm test
 ```
 
-121 checks: the salvaging, the rotation across one provider and across several, key
+267 checks: the salvaging, the route profiles (a tiny model swapped in by a meta-router is discarded, an empty `{}` is retried on another model, a quota reset passes through as `Retry-After`), the rotation across one provider and across several, key
 health — rotating past a hard failure, benching one that keeps failing, a success
 resetting the count, a 429 never counting toward it, and the queue never wedging shut
 even with every key benched — manually pausing a key and a whole provider (and that a
