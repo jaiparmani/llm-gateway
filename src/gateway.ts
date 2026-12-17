@@ -147,9 +147,57 @@ function upstreamFailure(status: number, message: string): GatewayError {
   return new GatewayError(message);
 }
 
+export type ContentPart =
+  | { type: "text"; text: string }
+  | { type: "image_url"; image_url: { url: string; detail?: string } }
+  | { type: "file"; file: { filename?: string; file_data: string } };
+
 export interface Message {
   role: "system" | "user" | "assistant";
-  content: string;
+  content: string | ContentPart[];
+}
+
+/** Rough token cost assigned to one image or file part. */
+export const MEDIA_TOKEN_ESTIMATE = 1000;
+
+/** The text of a message's content; media parts contribute nothing. */
+export function textOf(content: string | ContentPart[]): string {
+  if (typeof content === "string") return content;
+  return content.map((p) => (p.type === "text" ? p.text : "")).filter(Boolean).join("\n");
+}
+
+/** Whether any message carries an image or file part. */
+export function hasMedia(messages: Message[]): boolean {
+  return messages.some((m) => Array.isArray(m.content) && m.content.some((p) => p.type !== "text"));
+}
+
+/** Rough input-token estimate: ~4 chars per token of text, a fixed cost per media part. */
+export function estimateTokens(messages: Message[]): number {
+  let n = 0;
+  for (const m of messages) {
+    n += Math.ceil(textOf(m.content).length / 4);
+    if (Array.isArray(m.content)) n += m.content.filter((p) => p.type !== "text").length * MEDIA_TOKEN_ESTIMATE;
+  }
+  return n;
+}
+
+/**
+ * Gemini's OpenAI-compat layer takes PDFs as image_url data URLs rather than
+ * `file` parts, so convert those for that provider; everyone else passes through.
+ */
+function messagesFor(messages: Message[], provider: string): Message[] {
+  if (provider !== "gemini" || !hasMedia(messages)) return messages;
+  return messages.map((m) =>
+    Array.isArray(m.content)
+      ? { ...m, content: m.content.map((p): ContentPart => (p.type === "file" ? { type: "image_url", image_url: { url: p.file.file_data } } : p)) }
+      : m,
+  );
+}
+
+/** A request carries images/files but no healthy key's provider can read them. */
+export class NoVisionModel extends GatewayError {
+  override status = 400;
+  override code = "no_vision_model";
 }
 
 /** What a single key looks like to the provider right now. Masked, always. */
@@ -337,7 +385,7 @@ export class Gateway {
     jsonObject: boolean,
     requestId: string,
   ): Promise<Completion> {
-    const body: Record<string, unknown> = { model, messages };
+    const body: Record<string, unknown> = { model, messages: messagesFor(messages, key.provider) };
     if (jsonObject) {
       // Stops compliant models wrapping the object in prose. Not every model in
       // the free pool honours it, hence extractJson.
@@ -637,11 +685,18 @@ export class Gateway {
    * failed this request) go to the back so a retry lands on another model.
    */
   private async plan(
-    opts: { model?: string; route?: string; avoidModels?: Set<string>; providers?: string[] },
+    opts: { model?: string; route?: string; avoidModels?: Set<string>; providers?: string[]; vision?: boolean },
   ): Promise<{ key: ApiKeyRow; model: string }[]> {
     const profile = routeProfile(opts.route);
     const overrides = await this.store.modelOverrides();
-    const keys = profile
+    const canSee = (k: ApiKeyRow) => !opts.vision || !!providerOf(k.provider).vision;
+    const keys = opts.vision
+      ? await this.usableKeys(
+          (k) => canSee(k) && (!profile || this.pickModel(k, overrides, opts.model, profile) !== null),
+          () => new NoVisionModel("This request contains images or files, but no configured key belongs to a vision-capable provider (OpenRouter or Gemini). Add one at the admin page."),
+          opts.providers,
+        )
+      : profile
       ? await this.usableKeys(
           (k) => this.pickModel(k, overrides, opts.model, profile) !== null,
           () =>
@@ -676,7 +731,7 @@ export class Gateway {
     const requestId = opts.requestId ?? generateRequestId();
     const startMs = Date.now();
     const profile = routeProfile(opts.route);
-    const planned = await this.plan(opts);
+    const planned = await this.plan({ ...opts, vision: hasMedia(messages) });
     const tried: string[] = [];
     const failures: GatewayError[] = [];
 
@@ -737,7 +792,7 @@ export class Gateway {
     const requestId = opts.requestId ?? generateRequestId();
     // A stream commits to its key before the served model is known, so a
     // route profile here only constrains which model is asked for.
-    const planned = await this.plan(opts);
+    const planned = await this.plan({ ...opts, vision: hasMedia(messages) });
     const tried: string[] = [];
     const failures: GatewayError[] = [];
 
@@ -745,7 +800,7 @@ export class Gateway {
       tried.push(key.masked);
       const body: Record<string, unknown> = {
         model,
-        messages,
+        messages: messagesFor(messages, key.provider),
         stream: true,
         stream_options: { include_usage: true },
       };

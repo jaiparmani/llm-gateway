@@ -24,6 +24,8 @@ export interface ProviderDef {
    * rotates across just the keys whose provider sets this.
    */
   embeddings?: { url: string; model: string };
+  /** Accepts image_url / file (PDF) message parts. Everything else here is text-only. */
+  vision?: boolean;
   /**
    * Present only for a provider whose endpoint depends on the key itself —
    * Cloudflare puts the account ID in the URL path, so its stored "key" is
@@ -43,6 +45,7 @@ export const PROVIDERS: Record<string, ProviderDef> = {
     defaultModel: "openrouter/free",
     keyShape: /^sk-or-v1-[A-Za-z0-9]{32,}$/,
     keyHint: "sk-or-v1-…",
+    vision: true,
   },
   gemini: {
     id: "gemini",
@@ -60,6 +63,7 @@ export const PROVIDERS: Record<string, ProviderDef> = {
     // minimum rather than an exact count.
     keyShape: /^(AIza[A-Za-z0-9_-]{35}|AQ\.[A-Za-z0-9_.-]{20,})$/,
     keyHint: "AIza… or AQ.…",
+    vision: true,
   },
   groq: {
     id: "groq",

@@ -1097,6 +1097,54 @@ check("chat/stream with every key failing returns the normal JSON error", dAll.s
 const dUnauth = await reqDelta({ messages: msgD }, "");
 check("chat/stream needs a client token", dUnauth.status === 401, dUnauth.raw);
 
+console.log("\n── multimodal content: vision routing ──");
+
+const dbV = makeD1(schema);
+const storeV = new Store(dbV);
+const gatewayV = new Gateway(storeV, { defaultModel: "stub/default", upstreamUrl, timeoutMs: 5000 });
+const depsV = withWaitUntil({ store: storeV, gateway: gatewayV, adminToken: "admin-t0ken" });
+const reqV = reqFor(depsV);
+const geminiKeyV = "AIza" + "G".repeat(35);
+await storeV.addKey(groqKey, "", "groq");
+await storeV.addKey(geminiKeyV, "", "gemini");
+const tokV = (await reqV("POST", "/v1/clients", { name: "vision" })).body.token as string;
+async function streamV(body: unknown) {
+  const res = await handle(new Request("http://x/v1/chat/stream", {
+    method: "POST", headers: { Authorization: `Bearer ${tokV}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }), depsV);
+  return { status: res.status, raw: await res.text() };
+}
+const mm = [{ role: "user", content: [
+  { type: "text", text: "what is this?" },
+  { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+  { type: "file", file: { filename: "a.pdf", file_data: "data:application/pdf;base64,BBBB" } },
+] }];
+
+seen.length = 0;
+script = [sse(["a cat"])];
+const mmRes = await streamV({ messages: mm, providers: ["groq", "gemini"] });
+check("multimodal request skips the text-only preferred provider", mmRes.status === 200 && keysUsed().length === 1 && keysUsed()[0] === geminiKeyV, keysUsed());
+const sentParts = seen[0]?.body.messages[0].content;
+check("parts are forwarded; PDF file part becomes an image_url data URL for Gemini",
+  Array.isArray(sentParts) && sentParts[1].type === "image_url" && sentParts[2].type === "image_url" && sentParts[2].image_url.url.startsWith("data:application/pdf"), sentParts);
+
+seen.length = 0;
+script = [sse(["plain"])];
+const strRes = await streamV({ messages: msgD, providers: ["groq", "gemini"] });
+check("string content still works and honours the preferred provider", strRes.status === 200 && keysUsed()[0] === groqKey, keysUsed());
+
+const dbV2 = makeD1(schema);
+const storeV2 = new Store(dbV2);
+await storeV2.addKey(groqKey, "", "groq");
+const depsV2 = withWaitUntil({ store: storeV2, gateway: new Gateway(storeV2, { defaultModel: "stub/default", upstreamUrl, timeoutMs: 5000 }), adminToken: "admin-t0ken" });
+const tokV2 = (await reqFor(depsV2)("POST", "/v1/clients", { name: "v2" })).body.token as string;
+seen.length = 0;
+const noVis = await handle(new Request("http://x/v1/chat/stream", {
+  method: "POST", headers: { Authorization: `Bearer ${tokV2}`, "Content-Type": "application/json" }, body: JSON.stringify({ messages: mm }),
+}), depsV2);
+const noVisBody = await noVis.text();
+check("no vision-capable key gives a 400 no_vision_model before streaming", noVis.status === 400 && noVisBody.includes("no_vision_model") && seen.length === 0, noVisBody);
+
 console.log("\n── rate-limit-aware rotation: skip known-limited keys, wait out short ones ──");
 
 // ── persistence: a 429's reset time is remembered, not thrown away ──

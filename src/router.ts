@@ -1,5 +1,5 @@
 import { MODEL_CAPABILITIES, meetsProfile, ROUTE_PROFILES } from "./capabilities.ts";
-import { Gateway, GatewayError, generateRequestId, RateLimited, routeProfile, type Message } from "./gateway.ts";
+import { Gateway, GatewayError, generateRequestId, RateLimited, routeProfile, type ContentPart, type Message } from "./gateway.ts";
 import { chatMessages, insightsMessages, parseHistory, parseInsightsResult } from "./insights.ts";
 import { intentMessages, parseIntentOptions, resolveIntent } from "./intent.ts";
 import { isKnownProvider, PROVIDERS, providerOf } from "./providers.ts";
@@ -955,8 +955,23 @@ function parseMessages(raw: unknown): Message[] | null {
     if (!m || typeof m !== "object") return null;
     const { role, content } = m as { role?: unknown; content?: unknown };
     if (role !== "system" && role !== "user" && role !== "assistant") return null;
-    if (typeof content !== "string") return null;
-    out.push({ role, content });
+    if (typeof content === "string") {
+      out.push({ role, content });
+      continue;
+    }
+    if (!Array.isArray(content) || content.length === 0) return null;
+    const parts: ContentPart[] = [];
+    for (const p of content) {
+      if (!p || typeof p !== "object") return null;
+      const part = p as Record<string, any>;
+      if (part.type === "text" && typeof part.text === "string") parts.push({ type: "text", text: part.text });
+      else if (part.type === "image_url" && typeof part.image_url?.url === "string" && part.image_url.url) {
+        parts.push({ type: "image_url", image_url: { url: part.image_url.url, ...(typeof part.image_url.detail === "string" ? { detail: part.image_url.detail } : {}) } });
+      } else if (part.type === "file" && typeof part.file?.file_data === "string" && part.file.file_data) {
+        parts.push({ type: "file", file: { file_data: part.file.file_data, ...(typeof part.file.filename === "string" ? { filename: part.file.filename } : {}) } });
+      } else return null;
+    }
+    out.push({ role, content: parts });
   }
   return out;
 }
