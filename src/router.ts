@@ -185,6 +185,20 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
           const providers = Array.isArray(body.providers)
             ? body.providers.filter((p: unknown): p is string => typeof p === "string").map((p: string) => p.trim().toLowerCase())
             : undefined;
+          const rawModels = body.models;
+          let models: Record<string, string[]> | undefined;
+          if (rawModels !== undefined) {
+            if (!rawModels || typeof rawModels !== "object" || Array.isArray(rawModels) ||
+                !Object.values(rawModels).every((v) => Array.isArray(v) && v.every((m) => typeof m === "string"))) {
+              return json({ error: { code: "validation_failed", message: "`models` must be {providerId: string[]}." } }, 400);
+            }
+            models = Object.fromEntries(Object.entries(rawModels as Record<string, string[]>).map(([k, v]) => [k.trim().toLowerCase(), v]));
+          }
+          const effort = body.reasoning_effort;
+          if (effort !== undefined && effort !== "low" && effort !== "medium" && effort !== "high") {
+            return json({ error: { code: "validation_failed", message: '`reasoning_effort` must be "low", "medium" or "high".' } }, 400);
+          }
+          const firstByteMs = typeof body.first_byte_ms === "number" && body.first_byte_ms > 0 ? Math.min(body.first_byte_ms, 60_000) : undefined;
           const streamResult = await deps.gateway.chatStream(messages, {
             model: typeof body.model === "string" ? body.model : undefined,
             maxTokens: body.max_tokens,
@@ -196,7 +210,10 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
                   format: "delta" as const,
                   temperature: typeof body.temperature === "number" ? body.temperature : undefined,
                   providers,
-                  firstByteMs: 8000,
+                  firstByteMs: firstByteMs ?? 8000,
+                  models,
+                  search: body.search === true,
+                  reasoningEffort: effort,
                 }
               : {}),
           });

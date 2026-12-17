@@ -41,6 +41,8 @@ export default {
       defaultModel: env.DEFAULT_MODEL?.trim() || "openrouter/free",
       providerDefaultModels,
       ...(env.UPSTREAM_URL ? { upstreamUrl: env.UPSTREAM_URL } : {}),
+      defer: ctx.waitUntil.bind(ctx),
+      ...(env.UPSTREAM_URL ? { geminiNativeUrl: new URL(env.UPSTREAM_URL).origin + "/native" } : {}),
       referer: "https://github.com/jaiparmani/llm-gateway",
       title: "llm-gateway",
     });

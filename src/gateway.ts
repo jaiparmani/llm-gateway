@@ -68,6 +68,33 @@ export class RateLimited extends GatewayError {
   }
 }
 
+/** A 429 whose message names the model — another model on the same key may still answer. */
+export class ModelRateLimited extends RateLimited {}
+
+/** The provider says this model doesn't exist / isn't available to this key. Says nothing about the key's health. */
+export class ModelUnavailable extends GatewayError {
+  override status = 502;
+  override code = "model_unavailable";
+}
+
+const MODEL_UNAVAILABLE_TTL_MS = 10 * 60_000;
+const unavailableModels = new Map<string, number>();
+const modelCacheKey = (provider: string, model: string) => `${provider}\u0000${model}`;
+export function markModelUnavailable(provider: string, model: string): void {
+  unavailableModels.set(modelCacheKey(provider, model), Date.now() + MODEL_UNAVAILABLE_TTL_MS);
+}
+export function isModelUnavailable(provider: string, model: string): boolean {
+  const k = modelCacheKey(provider, model);
+  const exp = unavailableModels.get(k);
+  if (exp === undefined) return false;
+  if (exp <= Date.now()) { unavailableModels.delete(k); return false; }
+  return true;
+}
+export function clearUnavailableModels(): void { unavailableModels.clear(); }
+
+const MODEL_MISSING_RE = /(model[^.]*(not found|not supported|does not exist|doesn't exist|not available|unavailable|unknown|decommission|deprecat|no access|not have access))|(not found[^.]*model)|permission|do(es)? not have access/i;
+const THINKING_RE = /thinking|reasoning/i;
+
 export class BadModelOutput extends GatewayError {
   override status = 502;
   override code = "bad_model_output";
@@ -108,6 +135,8 @@ export class BadRequest extends GatewayError {
   override status = 400;
   override code = "bad_request";
 }
+
+class ThinkingRejected extends BadRequest {}
 
 /**
  * The provider is up but can't serve right now — a 5xx ("model is
@@ -293,6 +322,10 @@ export interface GatewayConfig {
    * whole pool. Default `DEFAULT_MAX_KEY_ATTEMPTS`.
    */
   maxKeyAttempts?: number;
+  /** Where a Worker's `ctx.waitUntil` goes: lets bookkeeping writes happen off the request's critical path. */
+  defer?: (p: Promise<unknown>) => void;
+  /** Base URL for Gemini's native API (tests point it at a stub). */
+  geminiNativeUrl?: string;
 }
 
 /** How a failed request is summarised to the caller — see `giveUp`. */
@@ -535,7 +568,7 @@ export class Gateway {
     noneMatch?: () => GatewayError,
     prefer?: string[],
   ): Promise<ApiKeyRow[]> {
-    const allKeys = await this.store.keys();
+    const [allKeys, pausedProviders] = await Promise.all([this.store.keys(), this.store.pausedProviders()]);
     if (noneMatch && allKeys.length === 0) {
       throw new NoKeysConfigured("No provider key is configured on the gateway. Add one at the admin page.");
     }
@@ -548,7 +581,6 @@ export class Gateway {
           : "No provider key is configured on the gateway. Add one at the admin page.",
       );
     }
-    const pausedProviders = await this.store.pausedProviders();
     const usable = candidates.filter((k) => !k.paused_at && !pausedProviders.has(k.provider));
     if (usable.length === 0) {
       throw new NoKeysConfigured(
@@ -776,6 +808,90 @@ export class Gateway {
    * (empty) stream has already reached the caller, which `streamCompletion`
    * below surfaces as a failed `outcome` for the usage ledger, not a retry.
    */
+  /** Runs a bookkeeping write off the critical path when a `defer` hook exists, inline otherwise. */
+  private async bg(p: Promise<unknown>): Promise<void> {
+    if (this.config.defer) this.config.defer(p.catch(() => {}));
+    else await p;
+  }
+
+  /** The ordered models to try on this key: caller's ladder (free-only on OpenRouter), skipping cached-unavailable, default last. */
+  private ladderFor(provider: string, planned: string, models?: Record<string, string[]>): string[] {
+    const wanted = (models?.[provider] ?? []).filter(
+      (m) => typeof m === "string" && m && (provider !== "openrouter" || m.endsWith(":free") || m === "openrouter/free"),
+    );
+    const out: string[] = [];
+    for (const m of [...wanted, planned]) if (!out.includes(m) && !isModelUnavailable(provider, m)) out.push(m);
+    return out.length ? out : [planned];
+  }
+
+  /**
+   * One upstream attempt of one model on one key. Resolves with a response
+   * whose headers already arrived 2xx; otherwise throws a classified error.
+   */
+  private async openModel(
+    key: ApiKeyRow,
+    model: string,
+    messages: Message[],
+    opts: { jsonObject?: boolean; maxTokens?: number; temperature?: number; firstByteMs?: number; reasoningEffort?: string },
+    native: boolean,
+    effort: string | undefined,
+  ): Promise<Response> {
+    let url: string;
+    let headers: Record<string, string>;
+    let body: Record<string, unknown>;
+    if (native) {
+      const nb = nativeGeminiBody(messages, opts, effort);
+      if (!nb) throw attributed(new BadRequest("Message parts cannot be sent to the native Gemini API."), key);
+      const base = this.config.geminiNativeUrl ?? "https://generativelanguage.googleapis.com/v1beta";
+      url = `${base}/models/${model}:streamGenerateContent?alt=sse`;
+      headers = { "x-goog-api-key": resolveKey(key.provider, key.key).token, "Content-Type": "application/json" };
+      body = nb;
+    } else {
+      url = this.urlFor(key);
+      headers = this.headers(key);
+      body = { model, messages: messagesFor(messages, key.provider), stream: true, stream_options: { include_usage: true } };
+      if (opts.jsonObject) body.response_format = { type: "json_object" };
+      if (opts.maxTokens) body.max_tokens = opts.maxTokens;
+      if (opts.temperature !== undefined) body.temperature = opts.temperature;
+      if (effort && acceptsReasoningEffort(key.provider, model)) body.reasoning_effort = effort;
+    }
+
+    const ac = new AbortController();
+    const overall = this.config.timeoutMs ?? 30_000;
+    let timer = setTimeout(() => ac.abort(), opts.firstByteMs ?? overall);
+    let response: Response;
+    try {
+      response = await fetch(url, { method: "POST", headers, body: JSON.stringify(body), signal: ac.signal });
+      clearTimeout(timer);
+      // Headers are in: from here the whole stream gets the long budget.
+      timer = setTimeout(() => ac.abort(), Math.max(overall, 90_000));
+    } catch (e) {
+      clearTimeout(timer);
+      throw attributed(new UpstreamUnavailable(`Could not reach the upstream provider: ${redact((e as Error).message, key)}`), key);
+    }
+
+    if (response.status === 429) {
+      const raw = redact(await providerMessage(response.clone()), key);
+      const { message, resetAt } = await rateLimitDetails(response);
+      this.bg(this.store.updateRateLimitSnapshot(key.id, parseRateLimitHeaders(response)));
+      const scoped = /model/i.test(raw);
+      throw attributed(scoped ? new ModelRateLimited(`${message} (${raw})`, resetAt) : new RateLimited(message, resetAt), key);
+    }
+    if (!response.ok || !response.body) {
+      if (response.ok) throw attributed(new GatewayError("The provider accepted the request but sent no stream body."), key);
+      const raw = redact(await providerMessage(response), key);
+      const message = `The provider returned ${response.status}: ${raw}`;
+      if (response.status === 400 && effort && THINKING_RE.test(raw)) {
+        throw attributed(new ThinkingRejected(message), key);
+      }
+      if (response.status === 404 || ((response.status === 400 || response.status === 403) && MODEL_MISSING_RE.test(raw))) {
+        throw attributed(new ModelUnavailable(message), key);
+      }
+      throw attributed(upstreamFailure(response.status, message), key);
+    }
+    return response;
+  }
+
   async chatStream(
     messages: Message[],
     opts: {
@@ -787,73 +903,91 @@ export class Gateway {
       providers?: string[];
       /** Give up on a key if its response headers take longer than this. */
       firstByteMs?: number;
+      /** Per-provider ordered model ladder. */
+      models?: Record<string, string[]>;
+      /** Ground with Google Search (Gemini keys only). */
+      search?: boolean;
+      reasoningEffort?: "low" | "medium" | "high";
     } = {},
   ): Promise<StreamCompletion> {
     const requestId = opts.requestId ?? generateRequestId();
-    // A stream commits to its key before the served model is known, so a
-    // route profile here only constrains which model is asked for.
-    const planned = await this.plan({ ...opts, vision: hasMedia(messages) });
+    const providers = opts.search ? ["gemini", ...(opts.providers ?? []).filter((p) => p !== "gemini")] : opts.providers;
+    const planned = await this.plan({ ...opts, providers, vision: hasMedia(messages) });
     const tried: string[] = [];
     const failures: GatewayError[] = [];
 
-    for (const { key, model } of planned) {
+    for (const { key, model: plannedModel } of planned) {
       tried.push(key.masked);
-      const body: Record<string, unknown> = {
-        model,
-        messages: messagesFor(messages, key.provider),
-        stream: true,
-        stream_options: { include_usage: true },
-      };
-      if (opts.jsonObject) body.response_format = { type: "json_object" };
-      if (opts.maxTokens) body.max_tokens = opts.maxTokens;
-      if (opts.temperature !== undefined) body.temperature = opts.temperature;
-
+      const ladder = this.ladderFor(key.provider, plannedModel, opts.models);
       try {
-        let response: Response;
-        const ac = new AbortController();
-        const overall = this.config.timeoutMs ?? 30_000;
-        let timer = setTimeout(() => ac.abort(), opts.firstByteMs ?? overall);
-        try {
-          response = await fetch(this.urlFor(key), {
-            method: "POST",
-            headers: this.headers(key),
-            body: JSON.stringify(body),
-            signal: ac.signal,
-          });
-          clearTimeout(timer);
-          // Headers are in: from here the whole stream gets the long budget.
-          timer = setTimeout(() => ac.abort(), Math.max(overall, 90_000));
-        } catch (e) {
-          clearTimeout(timer);
-          throw attributed(new UpstreamUnavailable(`Could not reach the upstream provider: ${redact((e as Error).message, key)}`), key);
+        let opened: { response: Response; model: string; searched: boolean } | null = null;
+        let lastErr: unknown = null;
+        let lastUnavailable: ModelUnavailable | null = null;
+        for (let i = 0; i < ladder.length && !opened; i++) {
+          const model = ladder[i]!;
+          const wantNative = !!opts.search && key.provider === "gemini" && opts.format === "delta";
+          const attempt = async (native: boolean): Promise<Response> => {
+            try {
+              return await this.openModel(key, model, messages, opts, native, opts.reasoningEffort);
+            } catch (e) {
+              if (e instanceof ThinkingRejected) return this.openModel(key, model, messages, opts, native, undefined);
+              throw e;
+            }
+          };
+          try {
+            let response: Response;
+            let searched = false;
+            if (wantNative) {
+              try {
+                response = await attempt(true);
+                searched = true;
+              } catch (e) {
+                // Grounding is a bonus: quota / permission / unsupported must never fail the turn.
+                const st = e instanceof GatewayError ? e : null;
+                if (!(st instanceof RateLimited || st instanceof KeyRejected || st instanceof BadRequest || st instanceof ModelUnavailable)) throw e;
+                response = await attempt(false);
+              }
+            } else {
+              response = await attempt(false);
+            }
+            opened = { response, model, searched };
+          } catch (e) {
+            if (e instanceof ModelUnavailable) {
+              markModelUnavailable(key.provider, model);
+              lastUnavailable = e;
+              continue;
+            }
+            if (e instanceof ModelRateLimited && i < ladder.length - 1) { lastErr = e; continue; }
+            throw e;
+          }
+        }
+        if (!opened) {
+          if (lastErr) throw lastErr;
+          // Every model was missing: that says nothing about the key, so no cooldown.
+          if (lastUnavailable) failures.push(lastUnavailable);
+          continue;
         }
 
-        if (response.status === 429) {
-          const { message, resetAt } = await rateLimitDetails(response);
-          const rlSnapshot = parseRateLimitHeaders(response);
-          await this.store.updateRateLimitSnapshot(key.id, rlSnapshot);
-          throw attributed(new RateLimited(message, resetAt), key);
-        }
-        if (!response.ok || !response.body) {
-          const message = response.ok
-            ? "The provider accepted the request but sent no stream body."
-            : `The provider returned ${response.status}: ${redact(await providerMessage(response), key)}`;
-          throw attributed(response.ok ? new GatewayError(message) : upstreamFailure(response.status, message), key);
-        }
-
-        // Proactive rate-limit snapshot from the streaming response headers.
-        const streamSnapshot = parseRateLimitHeaders(response);
-        await this.store.updateRateLimitSnapshot(key.id, streamSnapshot);
-
-        await this.store.pushToBack(key.id, false);
-        await this.store.clearFailures(key.id);
+        const { response, model, searched } = opened;
+        this.bg(this.store.updateRateLimitSnapshot(key.id, parseRateLimitHeaders(response)));
+        this.bg(
+          (async () => {
+            await this.store.pushToBack(key.id, false);
+            await this.store.clearFailures(key.id);
+          })(),
+        );
+        const native = searched;
         const { body: outBody, outcome } =
           opts.format === "delta"
-            ? deltaStream(response.body, model, key.provider)
-            : streamCompletion(response.body, model, key.masked, tried);
+            ? deltaStream(response.body!, model, key.provider, { gemini: native, search: opts.search ? searched : undefined })
+            : streamCompletion(response.body!, model, key.masked, tried);
         return { body: outBody, keyId: key.id, keyMasked: key.masked, provider: key.provider, keysTried: tried, requestId, outcome };
       } catch (e) {
-        await this.onKeyFailure(key, e, failures, tried, requestId);
+        if (this.config.defer && e instanceof GatewayError && !(e instanceof BadRequest)) {
+          this.bg(this.onKeyFailure(key, e, failures, tried, requestId));
+        } else {
+          await this.onKeyFailure(key, e, failures, tried, requestId);
+        }
       }
     }
 
@@ -1653,7 +1787,9 @@ function deltaStream(
   upstream: ReadableStream<Uint8Array>,
   requestedModel: string,
   provider: string,
+  mode: { gemini?: boolean; search?: boolean } = {},
 ): { body: ReadableStream<Uint8Array>; outcome: Promise<StreamOutcome> } {
+  const sources = new Map<string, { title: string; url: string }>();
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
   let resolveOutcome!: (o: StreamOutcome) => void;
@@ -1687,7 +1823,25 @@ function deltaStream(
           inputTokens = json.usage.prompt_tokens ?? inputTokens;
           outputTokens = json.usage.completion_tokens ?? outputTokens;
         }
-        const content = json?.choices?.[0]?.delta?.content;
+        let content: unknown;
+        if (mode.gemini) {
+          if (typeof json?.modelVersion === "string") finalModel = json.modelVersion;
+          const um = json?.usageMetadata;
+          if (um) {
+            inputTokens = um.promptTokenCount ?? inputTokens;
+            outputTokens = um.candidatesTokenCount ?? outputTokens;
+          }
+          const cand = json?.candidates?.[0];
+          for (const c of cand?.groundingMetadata?.groundingChunks ?? []) {
+            if (c?.web?.uri && !sources.has(c.web.uri)) sources.set(c.web.uri, { title: c.web.title ?? c.web.uri, url: c.web.uri });
+          }
+          content = (cand?.content?.parts ?? [])
+            .filter((p: any) => typeof p?.text === "string" && !p.thought)
+            .map((p: any) => p.text)
+            .join("");
+        } else {
+          content = json?.choices?.[0]?.delta?.content;
+        }
         if (typeof content !== "string" || !content) return;
         const text = strip.push(content);
         if (text) {
@@ -1712,7 +1866,10 @@ function deltaStream(
           controller.enqueue(sse({ error: { code: "empty_response", message } }));
           settle({ model: finalModel, inputTokens, outputTokens, ok: false, error: message });
         } else {
-          controller.enqueue(sse({ done: true, model: finalModel, provider, usage: { input_tokens: inputTokens, output_tokens: outputTokens } }));
+          controller.enqueue(sse({
+            done: true, model: finalModel, provider, usage: { input_tokens: inputTokens, output_tokens: outputTokens },
+            ...(mode.search !== undefined ? { searched: mode.search, ...(mode.search ? { sources: [...sources.values()] } : {}) } : {}),
+          }));
           settle({ model: finalModel, inputTokens, outputTokens, ok: true, error: null });
         }
         controller.close();
@@ -1731,4 +1888,52 @@ function deltaStream(
     },
   });
   return { body, outcome };
+}
+
+function acceptsReasoningEffort(provider: string, model: string): boolean {
+  if (provider === "gemini") return true;
+  if (provider === "groq" || provider === "cerebras") return /gpt-oss/i.test(model);
+  return false;
+}
+
+const THINKING_BUDGET = { low: 1024, medium: 4096, high: 16384 } as const;
+
+/** Gemini native generateContent body; null when a part can't be expressed (e.g. an https image URL). */
+function nativeGeminiBody(
+  messages: Message[],
+  opts: { maxTokens?: number; temperature?: number },
+  effort: string | undefined,
+): Record<string, unknown> | null {
+  const system: string[] = [];
+  const contents: { role: string; parts: Record<string, unknown>[] }[] = [];
+  const inline = (url: string) => {
+    const m = /^data:([^;,]+);base64,(.*)$/s.exec(url);
+    return m ? { inlineData: { mimeType: m[1], data: m[2] } } : null;
+  };
+  for (const m of messages) {
+    if (m.role === "system") { system.push(textOf(m.content)); continue; }
+    const parts: Record<string, unknown>[] = [];
+    if (typeof m.content === "string") parts.push({ text: m.content });
+    else {
+      for (const p of m.content) {
+        if (p.type === "text") parts.push({ text: p.text });
+        else {
+          const part = inline(p.type === "image_url" ? p.image_url.url : p.file.file_data);
+          if (!part) return null;
+          parts.push(part);
+        }
+      }
+    }
+    contents.push({ role: m.role === "assistant" ? "model" : "user", parts });
+  }
+  const generationConfig: Record<string, unknown> = {};
+  if (opts.maxTokens) generationConfig.maxOutputTokens = opts.maxTokens;
+  if (opts.temperature !== undefined) generationConfig.temperature = opts.temperature;
+  if (effort && effort in THINKING_BUDGET) generationConfig.thinkingConfig = { thinkingBudget: THINKING_BUDGET[effort as keyof typeof THINKING_BUDGET] };
+  return {
+    ...(system.length ? { systemInstruction: { parts: [{ text: system.join("\n\n") }] } } : {}),
+    contents,
+    tools: [{ google_search: {} }],
+    ...(Object.keys(generationConfig).length ? { generationConfig } : {}),
+  };
 }

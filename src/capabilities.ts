@@ -25,6 +25,7 @@ const JSON_ORDER: JsonReliability[] = ["poor", "ok", "reliable"];
 /** Keyed by normalised id — see `normaliseModelId`. */
 export const MODEL_CAPABILITIES: Record<string, ModelCapability> = {
   "gpt-oss-120b": { size: "large", json: "reliable", context: 131072 },
+  "gemini-4-hydrogen": { size: "frontier", json: "reliable", context: 1048576 },
   "gemini-3.8-flash": { size: "large", json: "reliable", context: 1048576 },
   "mistral-small-latest": { size: "medium", json: "reliable", context: 131072 },
   "qwen-3.8-27b": { size: "medium", json: "reliable", context: 131072 },

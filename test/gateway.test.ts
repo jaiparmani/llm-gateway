@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
-import { Gateway } from "../src/gateway.ts";
+import { clearUnavailableModels, Gateway, isModelUnavailable } from "../src/gateway.ts";
 import { PROVIDERS, resolveKey } from "../src/providers.ts";
 import { handle } from "../src/router.ts";
 import { extractJson } from "../src/salvage.ts";
@@ -33,14 +33,19 @@ function withWaitUntil<T extends { store: Store; gateway: Gateway; adminToken: s
 // A scripted reply is either a normal JSON body, or `raw: true` with `body`
 // as a preformatted SSE text payload — for exercising streaming. `headers`
 // adds to (or overrides) the response's own, e.g. a real Retry-After.
-let script: { status: number; body: unknown; raw?: boolean; headers?: Record<string, string> }[] = [];
-const seen: { auth: string; body: any }[] = [];
+let script: { status: number; body: unknown; raw?: boolean; headers?: Record<string, string>; delayMs?: number }[] = [];
+const seen: { auth: string; body: any; url?: string }[] = [];
 
 const stub = createServer(async (req, res) => {
   const chunks: Buffer[] = [];
   for await (const c of req) chunks.push(c as Buffer);
-  seen.push({ auth: req.headers.authorization ?? "", body: JSON.parse(Buffer.concat(chunks).toString()) });
+  seen.push({
+    auth: req.headers.authorization ?? (req.headers["x-goog-api-key"] ? `Bearer ${req.headers["x-goog-api-key"]}` : ""),
+    body: JSON.parse(Buffer.concat(chunks).toString()),
+    url: req.url,
+  });
   const next = script.shift() ?? { status: 200, body: { choices: [{ message: { content: "{}" } }] } };
+  if (next.delayMs) await new Promise((r) => setTimeout(r, next.delayMs));
   const key = seen.at(-1)!.auth.replace("Bearer ", "");
   if (next.raw) {
     res.writeHead(next.status, { "content-type": "text/event-stream", ...next.headers });
@@ -1144,6 +1149,103 @@ const noVis = await handle(new Request("http://x/v1/chat/stream", {
 }), depsV2);
 const noVisBody = await noVis.text();
 check("no vision-capable key gives a 400 no_vision_model before streaming", noVis.status === 400 && noVisBody.includes("no_vision_model") && seen.length === 0, noVisBody);
+
+console.log("\n── model ladder, grounding, reasoning, first_byte_ms ──");
+
+const nativeUrl = upstreamUrl.replace("/v1/chat/completions", "/native");
+const dbL = makeD1(schema);
+const storeL = new Store(dbL);
+const gatewayL = new Gateway(storeL, { defaultModel: "stub/default", upstreamUrl, geminiNativeUrl: nativeUrl, timeoutMs: 5000 });
+const depsL = withWaitUntil({ store: storeL, gateway: gatewayL, adminToken: "admin-t0ken" });
+const gKeyL = "AIza" + "L".repeat(35);
+const grKeyL = "gsk_" + "l".repeat(40);
+await storeL.addKey(grKeyL, "", "groq");
+await storeL.addKey(gKeyL, "", "gemini");
+const tokL = (await reqFor(depsL)("POST", "/v1/clients", { name: "ladder" })).body.token as string;
+async function streamL(body: unknown) {
+  const res = await handle(new Request("http://x/v1/chat/stream", {
+    method: "POST", headers: { Authorization: `Bearer ${tokL}`, "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }), depsL);
+  const raw = await res.text();
+  const events = raw.split("\n\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6)));
+  return { status: res.status, raw, events, done: events.find((e) => e.done) };
+}
+const gemSse = (parts: any[], extra: any = {}) => ({
+  status: 200, raw: true,
+  body: `data: ${JSON.stringify({ candidates: [{ content: { parts }, ...extra }], usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 4 }, modelVersion: "gemini-x" })}\n\n`,
+});
+const msgL = [{ role: "user", content: "hi" }];
+
+clearUnavailableModels();
+seen.length = 0;
+script = [{ status: 404, body: { error: { message: "model not found" } } }, sse(["ok"], undefined, "good-model")];
+const lad = await streamL({ messages: msgL, providers: ["groq"], models: { groq: ["bad-model", "good-model"] } });
+check("ladder: a 404 model moves to the next model on the SAME key",
+  lad.status === 200 && seen.length === 2 && seen[0]!.body.model === "bad-model" && seen[1]!.body.model === "good-model" && keysUsed()[0] === keysUsed()[1], seen.map((x) => x.body.model));
+check("ladder: done reports the model actually used", lad.done?.model === "good-model", lad.raw);
+const keyRowL = ((await reqFor(depsL)("GET", "/v1/keys")).body.queue as any[]).find((k) => k.provider === "groq");
+check("ladder: a missing model does not cool the key", !keyRowL.rateLimitedUntil && !keyRowL.benched, keyRowL);
+check("ladder: unavailable model is cached", isModelUnavailable("groq", "bad-model"));
+seen.length = 0;
+script = [sse(["again"])];
+await streamL({ messages: msgL, providers: ["groq"], models: { groq: ["bad-model", "good-model"] } });
+check("ladder: cached-unavailable model is skipped on later requests", seen.length === 1 && seen[0]!.body.model === "good-model", seen.map((x) => x.body.model));
+
+clearUnavailableModels();
+seen.length = 0;
+script = [{ status: 429, body: { error: { message: "Rate limit reached for model `m1`" } } }, sse(["second model"])];
+const lad2 = await streamL({ messages: msgL, providers: ["groq"], models: { groq: ["m1", "m2"] } });
+check("ladder: a model-scoped 429 moves to the next model", lad2.status === 200 && seen.length === 2 && seen[1]!.body.model === "m2", seen.map((x) => x.body.model));
+
+seen.length = 0;
+script = [sse(["x"])];
+await streamL({ messages: msgL, providers: ["groq"], reasoning_effort: "high" });
+check("reasoning_effort is forwarded to Groq gpt-oss", seen[0]?.body.reasoning_effort === "high", seen[0]?.body);
+
+seen.length = 0;
+script = [{ status: 400, body: { error: { message: "reasoning_effort is not supported" } } }, sse(["x"])];
+const re400 = await streamL({ messages: msgL, providers: ["groq"], reasoning_effort: "low" });
+check("a 400 about reasoning retries once without it", re400.status === 200 && seen.length === 2 && seen[1]!.body.reasoning_effort === undefined, seen.map((x) => x.body));
+
+seen.length = 0;
+script = [
+  gemSse([{ text: "private thoughts", thought: true }, { text: "Hello " }]),
+];
+script = [{ status: 200, raw: true, body:
+  `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "secret", thought: true }, { text: "Hello " }] } }] })}\n\n` +
+  `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "world" }] }, groundingMetadata: { groundingChunks: [{ web: { uri: "https://a.example", title: "A" } }, { web: { uri: "https://a.example", title: "A" } }, { web: { uri: "https://b.example", title: "B" } }] } }], usageMetadata: { promptTokenCount: 3, candidatesTokenCount: 4 }, modelVersion: "gemini-x" })}\n\n` }];
+const grounded = await streamL({
+  messages: [{ role: "system", content: "be brief" }, { role: "user", content: "news?" }, { role: "assistant", content: "ok" }, { role: "user", content: [{ type: "text", text: "see" }, { type: "image_url", image_url: { url: "data:image/png;base64,QUJD" } }] }],
+  providers: ["groq"], search: true, reasoning_effort: "medium",
+});
+const gb = seen[0]?.body;
+check("search prefers Gemini even when another provider is listed first", keysUsed()[0] === gKeyL && seen[0]!.url!.includes(":streamGenerateContent?alt=sse"), seen[0]?.url);
+check("search: native body has tools, systemInstruction, roles, inlineData, thinkingBudget",
+  gb.tools?.[0]?.google_search && gb.systemInstruction.parts[0].text === "be brief" && gb.contents[1].role === "model" &&
+  gb.contents[2].parts[1].inlineData.mimeType === "image/png" && gb.generationConfig.thinkingConfig.thinkingBudget === 4096, gb);
+check("search: grounded deltas stream, thought parts are not forwarded",
+  grounded.events.filter((e) => e.delta !== undefined).map((e) => e.delta).join("") === "Hello world" && !grounded.raw.includes("secret"), grounded.raw);
+check("search: done carries searched:true and deduped sources",
+  grounded.done?.searched === true && grounded.done.sources.length === 2 && grounded.done.sources[1].url === "https://b.example" && grounded.done.provider === "gemini" && grounded.done.usage.input_tokens === 3, grounded.done);
+
+seen.length = 0;
+script = [{ status: 429, body: { error: { message: "grounding quota" } } }, sse(["plain answer"])];
+const fb = await streamL({ messages: msgL, search: true });
+check("grounding 429 falls back to an unsearched stream with searched:false",
+  fb.status === 200 && seen.length === 2 && seen[1]!.url!.includes("chat/completions") && fb.done?.searched === false && fb.events[0]?.delta === "plain answer" && fb.done.sources === undefined, fb.raw);
+
+seen.length = 0;
+script = [sse(["x"])];
+const nos = await streamL({ messages: msgL, providers: ["groq"] });
+check("no search requested: done has no searched field", nos.done && nos.done.searched === undefined, nos.done);
+
+// first_byte_ms: a slow-headers upstream is abandoned and the next key answers
+seen.length = 0;
+script = [{ ...sse(["slow"]), delayMs: 1500 }, sse(["fast"])];
+const t0 = Date.now();
+const fbm = await streamL({ messages: msgL, providers: ["groq", "gemini"], first_byte_ms: 200 });
+check("first_byte_ms abandons a slow upstream and the next key answers quickly",
+  fbm.status === 200 && fbm.events[0]?.delta === "fast" && Date.now() - t0 < 1200 && fbm.done.provider === "gemini", { ms: Date.now() - t0, raw: fbm.raw });
 
 console.log("\n── rate-limit-aware rotation: skip known-limited keys, wait out short ones ──");
 
