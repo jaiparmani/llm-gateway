@@ -1018,6 +1018,85 @@ const emptyRow = (await storeS.usage(10)).find((r: any) => typeof r.error === "s
 check("an empty stream is recorded as a failure after the fact, not silently dropped",
   !!emptyRow && emptyRow.ok === 0, emptyRow);
 
+console.log("\n── POST /v1/chat/stream: delta protocol ──");
+
+const dbD = makeD1(schema);
+const storeD = new Store(dbD);
+const gatewayD = new Gateway(storeD, { defaultModel: "stub/default", upstreamUrl, timeoutMs: 5000 });
+const depsD = withWaitUntil({ store: storeD, gateway: gatewayD, adminToken: "admin-t0ken" });
+const reqD = reqFor(depsD);
+const groqKey = "gsk_" + "g".repeat(40);
+const csKey = "csk-" + "c".repeat(40);
+await storeD.addKey(keyOf("o"), "", "openrouter");
+await storeD.addKey(groqKey, "", "groq");
+await storeD.addKey(csKey, "", "cerebras");
+const tokD = (await reqD("POST", "/v1/clients", { name: "deltas" })).body.token as string;
+
+async function reqDelta(body: unknown, token = tokD) {
+  const res = await handle(
+    new Request("http://x/v1/chat/stream", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+    depsD,
+  );
+  const raw = await res.text();
+  const events = raw.split("\n\n").filter((l) => l.startsWith("data: ")).map((l) => JSON.parse(l.slice(6)));
+  return { status: res.status, res, raw, events };
+}
+const msgD = [{ role: "user", content: "hi" }];
+
+seen.length = 0;
+script = [sse(["Hel", "lo!"])];
+const dHappy = await reqDelta({ messages: msgD, providers: ["groq"] });
+check("chat/stream returns SSE with no-cache",
+  dHappy.status === 200 && (dHappy.res.headers.get("content-type") ?? "").includes("text/event-stream; charset=utf-8") &&
+  dHappy.res.headers.get("cache-control") === "no-cache", dHappy.raw);
+check("chat/stream emits ordered deltas then a done event with model/provider/usage",
+  dHappy.events[0]?.delta === "Hel" && dHappy.events[1]?.delta === "lo!" &&
+  dHappy.events[2]?.done === true && dHappy.events[2].provider === "groq" && dHappy.events[2].model === "stub/model-a" &&
+  dHappy.events[2].usage.input_tokens === 5 && dHappy.events[2].usage.output_tokens === 9 && dHappy.events.length === 3, dHappy.raw);
+check("chat/stream asks upstream for a stream with usage", seen[0]?.body.stream === true && seen[0]?.body.stream_options?.include_usage === true, seen[0]?.body);
+check("chat/stream passes temperature and max_tokens through",
+  (await (async () => { seen.length = 0; script = [sse(["x"])]; await reqDelta({ messages: msgD, temperature: 0.3, max_tokens: 50 }); return seen[0]?.body.temperature === 0.3 && seen[0]?.body.max_tokens === 50; })()));
+await depsD.drain();
+const dRows = (await storeD.usage(10)) as any[];
+check("chat/stream writes one ledger row per request", dRows.length === 2 && dRows.every((r) => r.ok === 1), dRows);
+
+seen.length = 0;
+script = [sse(["x"])];
+await reqDelta({ messages: msgD, providers: ["nonsense", "cerebras", "groq"] });
+check("providers preference orders keys; unknown ids ignored", keysUsed()[0] === csKey, keysUsed());
+
+seen.length = 0;
+script = [rateLimited(), sse(["second"])];
+const dFail = await reqDelta({ messages: msgD, providers: ["groq", "cerebras"] });
+check("chat/stream fails over from a 429 key before any bytes",
+  dFail.status === 200 && keysUsed()[0] === groqKey && keysUsed()[1] === csKey && dFail.events[0]?.delta === "second" && dFail.events.at(-1)?.provider === "cerebras", dFail.raw);
+
+seen.length = 0;
+script = [sse(["<thi", "nk>secret ", "reasoning</th", "ink>Answer", " here"])];
+const dThink = await reqDelta({ messages: msgD, providers: ["openrouter"] });
+const dText = dThink.events.filter((e) => e.delta !== undefined).map((e) => e.delta).join("");
+check("think tags are stripped even when split across chunks", dText === "Answer here" && !dThink.raw.includes("secret"), dThink.raw);
+
+seen.length = 0;
+script = [{ status: 200, raw: true, body:
+  `data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: "thinking...", content: null } }] })}\n\n` +
+  `data: ${JSON.stringify({ choices: [{ delta: { reasoning: "more" } }] })}\n\n` +
+  `data: ${JSON.stringify({ choices: [{ delta: { content: "ok" } }] })}\n\ndata: [DONE]\n\n` }];
+const dReason = await reqDelta({ messages: msgD });
+check("reasoning fields are never forwarded", !dReason.raw.includes("thinking") && dReason.events[0]?.delta === "ok", dReason.raw);
+
+seen.length = 0;
+script = [rateLimited(), rateLimited(), rateLimited()];
+const dAll = await reqDelta({ messages: msgD });
+check("chat/stream with every key failing returns the normal JSON error", dAll.status === 429 && !!dAll.events.length === false && dAll.raw.includes("rate_limited"), dAll.raw);
+
+const dUnauth = await reqDelta({ messages: msgD }, "");
+check("chat/stream needs a client token", dUnauth.status === 401, dUnauth.raw);
+
 console.log("\n── rate-limit-aware rotation: skip known-limited keys, wait out short ones ──");
 
 // ── persistence: a 429's reset time is remembered, not thrown away ──

@@ -81,3 +81,46 @@ export function extractJson(text: string, expectKey?: string): Record<string, un
   if (fallback) return fallback;
   throw new SalvageError("Could not find a JSON object in the model's response.");
 }
+
+/**
+ * Incremental <think>...</think> remover for streamed text. Tags may be split
+ * across chunks, so a trailing partial tag is held back until it resolves.
+ */
+export function createThinkStripper(): { push(text: string): string; flush(): string } {
+  const OPEN = "<think>";
+  const CLOSE = "</think>";
+  let inThink = false;
+  let pending = "";
+  const heldLen = (text: string, tag: string): number => {
+    for (let n = Math.min(tag.length - 1, text.length); n > 0; n--) {
+      if (tag.startsWith(text.slice(text.length - n))) return n;
+    }
+    return 0;
+  };
+  return {
+    push(text: string): string {
+      pending += text;
+      let out = "";
+      while (pending) {
+        const tag = inThink ? CLOSE : OPEN;
+        const idx = pending.indexOf(tag);
+        if (idx >= 0) {
+          if (!inThink) out += pending.slice(0, idx);
+          pending = pending.slice(idx + tag.length);
+          inThink = !inThink;
+          continue;
+        }
+        const hold = heldLen(pending, tag);
+        if (!inThink) out += pending.slice(0, pending.length - hold);
+        pending = pending.slice(pending.length - hold);
+        break;
+      }
+      return out;
+    },
+    flush(): string {
+      const rest = inThink ? "" : pending;
+      pending = "";
+      return rest;
+    },
+  };
+}

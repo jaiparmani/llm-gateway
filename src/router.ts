@@ -127,7 +127,7 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
     }
 
     // ── inference ───────────────────────────────────────────────────────────
-    if (path === "/v1/chat/completions" || path === "/v1/json") {
+    if (path === "/v1/chat/completions" || path === "/v1/json" || path === "/v1/chat/stream") {
       const auth = await deps.store.authenticateClient(bearer);
       if (!auth) {
         return json({ error: { code: "unauthorized", message: "Send Authorization: Bearer <client token>." } }, 401);
@@ -180,13 +180,25 @@ export async function handle(request: Request, deps: RouterDeps): Promise<Respon
           });
         }
 
-        if (body.stream === true) {
+        if (path === "/v1/chat/stream" || body.stream === true) {
+          const delta = path === "/v1/chat/stream";
+          const providers = Array.isArray(body.providers)
+            ? body.providers.filter((p: unknown): p is string => typeof p === "string").map((p: string) => p.trim().toLowerCase())
+            : undefined;
           const streamResult = await deps.gateway.chatStream(messages, {
-            model: body.model,
+            model: typeof body.model === "string" ? body.model : undefined,
             maxTokens: body.max_tokens,
             jsonObject: body.response_format?.type === "json_object",
             requestId,
             route,
+            ...(delta
+              ? {
+                  format: "delta" as const,
+                  temperature: typeof body.temperature === "number" ? body.temperature : undefined,
+                  providers,
+                  firstByteMs: 8000,
+                }
+              : {}),
           });
           deps.waitUntil(streamResult.outcome.then((o) =>
             record(deps, client, {

@@ -1,4 +1,4 @@
-import { extractJson, SalvageError } from "./salvage.ts";
+import { createThinkStripper, extractJson, SalvageError } from "./salvage.ts";
 import { isKnownProvider, providerIds, providerOf, resolveKey } from "./providers.ts";
 import {
   capabilityOf,
@@ -485,6 +485,7 @@ export class Gateway {
   private async usableKeys(
     predicate?: (k: ApiKeyRow) => boolean,
     noneMatch?: () => GatewayError,
+    prefer?: string[],
   ): Promise<ApiKeyRow[]> {
     const allKeys = await this.store.keys();
     if (noneMatch && allKeys.length === 0) {
@@ -510,7 +511,12 @@ export class Gateway {
     }
     const now = Date.now();
     const cap = Math.max(1, this.config.maxKeyAttempts ?? DEFAULT_MAX_KEY_ATTEMPTS);
-    const healthy = usable.filter((k) => !k.benched_at && (!k.rate_limited_until || Date.parse(k.rate_limited_until) <= now));
+    let healthy = usable.filter((k) => !k.benched_at && (!k.rate_limited_until || Date.parse(k.rate_limited_until) <= now));
+    if (prefer?.length) {
+      // Caller's provider preference first (in its order), the rest keep rotation order.
+      const rank = (k: ApiKeyRow) => { const i = prefer.indexOf(k.provider); return i < 0 ? prefer.length : i; };
+      healthy = healthy.map((k, i) => ({ k, i })).sort((a, b) => rank(a.k) - rank(b.k) || a.i - b.i).map((x) => x.k);
+    }
     const benched = usable
       .filter((k) => k.benched_at !== null)
       .sort((a, b) => Date.parse(a.benched_at!) - Date.parse(b.benched_at!));
@@ -631,7 +637,7 @@ export class Gateway {
    * failed this request) go to the back so a retry lands on another model.
    */
   private async plan(
-    opts: { model?: string; route?: string; avoidModels?: Set<string> },
+    opts: { model?: string; route?: string; avoidModels?: Set<string>; providers?: string[] },
   ): Promise<{ key: ApiKeyRow; model: string }[]> {
     const profile = routeProfile(opts.route);
     const overrides = await this.store.modelOverrides();
@@ -642,8 +648,9 @@ export class Gateway {
             new NoCapableModel(
               `No configured key can reach a model that meets the "${opts.route}" route's bar. Add a key for a provider with a capable free model (see GET /v1/routes).`,
             ),
+          opts.providers,
         )
-      : await this.usableKeys();
+      : await this.usableKeys(undefined, undefined, opts.providers);
     await this.waitForEarliestReset(keys);
     const planned = keys.map((key) => ({ key, model: this.pickModel(key, overrides, opts.model, profile)! }));
     const avoid = opts.avoidModels;
@@ -716,7 +723,16 @@ export class Gateway {
    */
   async chatStream(
     messages: Message[],
-    opts: { model?: string; maxTokens?: number; jsonObject?: boolean; requestId?: string; route?: string } = {},
+    opts: {
+      model?: string; maxTokens?: number; jsonObject?: boolean; requestId?: string; route?: string;
+      /** "delta" reshapes into the simple `{delta}` / `{done}` SSE of POST /v1/chat/stream. */
+      format?: "openai" | "delta";
+      temperature?: number;
+      /** Ordered provider-id preference; unknown ids are ignored. */
+      providers?: string[];
+      /** Give up on a key if its response headers take longer than this. */
+      firstByteMs?: number;
+    } = {},
   ): Promise<StreamCompletion> {
     const requestId = opts.requestId ?? generateRequestId();
     // A stream commits to its key before the served model is known, so a
@@ -735,17 +751,25 @@ export class Gateway {
       };
       if (opts.jsonObject) body.response_format = { type: "json_object" };
       if (opts.maxTokens) body.max_tokens = opts.maxTokens;
+      if (opts.temperature !== undefined) body.temperature = opts.temperature;
 
       try {
         let response: Response;
+        const ac = new AbortController();
+        const overall = this.config.timeoutMs ?? 30_000;
+        let timer = setTimeout(() => ac.abort(), opts.firstByteMs ?? overall);
         try {
           response = await fetch(this.urlFor(key), {
             method: "POST",
             headers: this.headers(key),
             body: JSON.stringify(body),
-            signal: AbortSignal.timeout(this.config.timeoutMs ?? 30_000),
+            signal: ac.signal,
           });
+          clearTimeout(timer);
+          // Headers are in: from here the whole stream gets the long budget.
+          timer = setTimeout(() => ac.abort(), Math.max(overall, 90_000));
         } catch (e) {
+          clearTimeout(timer);
           throw attributed(new UpstreamUnavailable(`Could not reach the upstream provider: ${redact((e as Error).message, key)}`), key);
         }
 
@@ -768,7 +792,10 @@ export class Gateway {
 
         await this.store.pushToBack(key.id, false);
         await this.store.clearFailures(key.id);
-        const { body: outBody, outcome } = streamCompletion(response.body, model, key.masked, tried);
+        const { body: outBody, outcome } =
+          opts.format === "delta"
+            ? deltaStream(response.body, model, key.provider)
+            : streamCompletion(response.body, model, key.masked, tried);
         return { body: outBody, keyId: key.id, keyMasked: key.masked, provider: key.provider, keysTried: tried, requestId, outcome };
       } catch (e) {
         await this.onKeyFailure(key, e, failures, tried, requestId);
@@ -1558,5 +1585,95 @@ function streamCompletion(
     },
   });
 
+  return { body, outcome };
+}
+
+/**
+ * Reshapes upstream OpenAI-style SSE into the gateway's simple delta
+ * protocol: `{"delta"}` lines, one `{"done"}` (or `{"error"}`) at the end.
+ * Only `choices[0].delta.content` is forwarded; reasoning fields are ignored
+ * and any <think>...</think> segment is stripped.
+ */
+function deltaStream(
+  upstream: ReadableStream<Uint8Array>,
+  requestedModel: string,
+  provider: string,
+): { body: ReadableStream<Uint8Array>; outcome: Promise<StreamOutcome> } {
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  let resolveOutcome!: (o: StreamOutcome) => void;
+  const outcome = new Promise<StreamOutcome>((res) => { resolveOutcome = res; });
+  let settled = false;
+  let finalModel = requestedModel;
+  let inputTokens: number | null = null;
+  let outputTokens: number | null = null;
+  let sawContent = false;
+  let buffer = "";
+  const strip = createThinkStripper();
+  const settle = (o: StreamOutcome) => {
+    if (settled) return;
+    settled = true;
+    resolveOutcome(o);
+  };
+  const sse = (obj: unknown) => encoder.encode(`data: ${JSON.stringify(obj)}\n\n`);
+
+  const body = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const reader = upstream.getReader();
+      const handleLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) return;
+        const payload = trimmed.slice(5).trim();
+        if (!payload || payload === "[DONE]") return;
+        let json: any;
+        try { json = JSON.parse(payload); } catch { return; }
+        if (typeof json?.model === "string") finalModel = json.model;
+        if (json?.usage) {
+          inputTokens = json.usage.prompt_tokens ?? inputTokens;
+          outputTokens = json.usage.completion_tokens ?? outputTokens;
+        }
+        const content = json?.choices?.[0]?.delta?.content;
+        if (typeof content !== "string" || !content) return;
+        const text = strip.push(content);
+        if (text) {
+          sawContent = true;
+          controller.enqueue(sse({ delta: text }));
+        }
+      };
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const lines = buffer.split("\n");
+          buffer = lines.pop() ?? "";
+          for (const line of lines) handleLine(line);
+        }
+        if (buffer) handleLine(buffer);
+        const tail = strip.flush();
+        if (tail) { sawContent = true; controller.enqueue(sse({ delta: tail })); }
+        if (!sawContent) {
+          const message = `${finalModel} returned an empty stream.`;
+          controller.enqueue(sse({ error: { code: "empty_response", message } }));
+          settle({ model: finalModel, inputTokens, outputTokens, ok: false, error: message });
+        } else {
+          controller.enqueue(sse({ done: true, model: finalModel, provider, usage: { input_tokens: inputTokens, output_tokens: outputTokens } }));
+          settle({ model: finalModel, inputTokens, outputTokens, ok: true, error: null });
+        }
+        controller.close();
+      } catch (e) {
+        const message = `The stream ended early: ${(e as Error).message}`;
+        try { controller.enqueue(sse({ error: { code: "stream_interrupted", message } })); controller.close(); } catch { /* client gone */ }
+        settle({ model: finalModel, inputTokens, outputTokens, ok: false, error: message });
+      }
+    },
+    cancel(reason) {
+      settle({
+        model: finalModel, inputTokens, outputTokens, ok: sawContent,
+        error: sawContent ? null : "The client disconnected before the stream finished.",
+      });
+      upstream.cancel(reason).catch(() => {});
+    },
+  });
   return { body, outcome };
 }
